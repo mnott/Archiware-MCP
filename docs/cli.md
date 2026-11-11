@@ -73,14 +73,14 @@ Commands:
   pack_status --set NAME   detached pack: tars done/total, bytes, current tar, rate, ETA, log tail
   pack_stop --set NAME     stop a detached pack after the current tar (needs --yes)
   catalog_sets           sets with tars, files, bytes, status
-  index_sync [--client C] [--full] [--detach] [--no-dtime]   copy P5's backup index (names, dirs, versions) into the catalogue db; incremental unless --full
+  index_sync [--client C] [--full] [--wait] [--no-dtime] [--status] [--reset --yes]   copy P5's backup index into the catalogue db; incremental unless --full. Detached on the host, returns the log path; --status follows it; --wait stays in the foreground; --reset clears the client's copy (once after the dirs fix)
   index_status   index_sync state per client (last id/btime, rows), table sizes, detached runs with rows/s
   find_file <name|glob> [--client C] [--since YYYY-MM-DD] [--under /path] [--limit N]   every backed-up version of every matching file, each with all places to fetch it from, cheapest first
   restore_version <path> <versionKey> [--to original|<dir>] [--on-conflict refuse|rename|overwrite] [--force-sync] [--from <location id>] [--client C]   restore one version from its cheapest place; no --yes = preview with planId, then --yes --plan <id>
   catalog_search <pattern> [--set NAME] [--limit N]   find files (glob or substring) with tar, on-disk and tape location
   catalog_restore <path> --set NAME [--to original|<dir>] [--on-conflict ...]   extract one file from its tar (preview, then --yes --plan <id>)
   catalog_drop --set NAME                         delete a set's catalogue rows, not its tars (needs --yes)
-  viewer_deploy --network N --catalog-ip IP --db-ip IP [--host H] [--dir D] [--data-dir D] [--p5-index D] [--pack-root D] [--subpath S] [--viewer-user U] [--p5-base-url URL] [--tz Z]
+  viewer_deploy --network N --catalog-ip IP --db-ip IP [--host H] [--dir D] [--data-dir D] [--p5-index D] [--pack-root D] [--subpath S] [--viewer-user U] [--p5-base-url URL] [--tz Z] [--db-buffer-pool 8G]
                          deploy the catalogue viewer (web page + its own MariaDB + nightly dump) on a docker host (plan without --yes)
   viewer_status          viewer containers, health, database size, last dump, cache entries
   catalog_migrate --from <host[:port]> --user U --password-file F [--source-tls verify|skip-verify|off] [--force]   copy archive_catalog from an existing MySQL into the viewer's database; F is read on THIS machine; skip-verify for a self-signed source cert (plan without --yes)

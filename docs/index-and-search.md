@@ -37,7 +37,7 @@ With no `--client` every client found under `<P5 config>/index/backup` is synced
 | `--detach` | Start the run on the P5 host and return at once; see below |
 | `--no-dtime` | Incremental runs skip the second part (versions that ended) |
 
-MCP tool: `index_sync` (`client`, `full`, `detach`, `noDtime`).
+MCP tool: `index_sync` (`client`, `full`, `wait`, `status`, `reset`, `confirm`, `noDtime`).
 
 ### Full and incremental
 
@@ -48,18 +48,26 @@ MCP tool: `index_sync` (`client`, `full`, `detach`, `noDtime`).
 
 ### How it works
 
-Phase 1 builds every directory path with one recursive query over the parent index of `files.db`. Phase 2 streams the version rows in one scan and merges them in batches of 200 000 rows into `names`, `p5_dirs` and `p5_files` inside the database. No id map is held in a client, so memory stays bounded. The pipeline runs at low priority (`nice`, `ionice` where available). The credentials file is streamed into the container ahead of the SQL and exists there only while the client runs.
+Phase 1 builds every directory path with one recursive query over the parent index of `files.db`. P5 keeps one `elements` row per version of an entity (a rename or move adds a row with the same `eid`), so the query first reduces `elements` to ONE row per directory `eid` (the newest version, highest `id`) in a temp table (`SQLITE_TMPDIR`, default `/tmp/archiware-sync/tmp`; `files.db` itself is never written) and builds the paths from that. The result is exactly one path per directory. Phase 2 streams the version rows in one scan and merges them in batches of 200 000 rows into `names`, `p5_dirs` and `p5_files` inside the database. No id map is held in a client, so memory stays bounded. The pipeline runs at low priority (`nice`, `ionice` where available). The credentials file is streamed into the container ahead of the SQL and exists there only while the client runs.
 
-### Foreground and detached
+### Detached by default, status, reset
 
-A foreground run prints progress lines and reports rows and rows per second. It has a 12 hour limit. For a big index start it on the host:
+`index_sync` starts the pipeline on the P5 host (`setsid nohup`, log `/tmp/archiware-sync/<client>.log`, pid file `<client>.pid`) and returns at once with the log path. The client can disconnect or time out; the run and its result stay on the host. Follow it:
 
 ```
-archiware index_sync --detach
-archiware index_status
+archiware index_sync --status      # same as index_status: state, phase, PROGRESS rows, rows/s, log tail
+archiware index_sync --wait        # stay in the foreground instead (12 hour client limit)
 ```
 
-`--detach` starts a self-contained runner with `setsid nohup` on the P5 host (logs in `/tmp/archiware-sync/<client>.log`), so you can disconnect. Rerun `index_sync` to resume.
+Directory paths from versions of `index_sync` before 0.3.2 were multiplied per rename or move. Clear them once, then run a full sync:
+
+```
+archiware index_sync --client C --reset          # preview: lists the statements
+archiware index_sync --client C --reset --yes    # clears p5_files, p5_dirs, index_state of C and the dirs nothing refers to
+archiware index_sync --client C --full
+```
+
+`--reset` refuses while a sync is running on the host.
 
 ### Nightly
 
@@ -97,9 +105,11 @@ MCP tool: `find_file` (`pattern`, `client`, `since`, `under`, `limit`).
 
 | Pattern | Matches |
 |---|---|
-| `offer` | Substring of the file name |
+| `offer.docx` | Exact file name (index lookup, fast) |
+| `offer*` | Names starting with `offer` (index prefix range, fast) |
+| `*offer*` | Substring of the file name. A leading wildcard is a full scan of all names (slow on a large index; the result notes say so) |
 | `offer*.docx`, `?.txt` | Glob: `*` any characters, `?` one character; anchored at both ends |
-| `/data/projects/offer.docx`, `projects/offer*` | The text after the last `/` is matched against the file name as above, and the whole pattern against the full path: a substring of it without `*` or `?`, anchored with them |
+| `/data/projects/offer.docx`, `projects/offer*` | The text after the last `/` is matched against the file name as above, and the whole pattern against the full path: matched exactly without `*` or `?`, as a glob with them |
 
 | Option | Meaning |
 |---|---|

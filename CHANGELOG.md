@@ -4,6 +4,12 @@
 
 **Important: single-path restores in 0.2.0 were wrong and are fixed.** In 0.2.0, `restore --at` / `restore --job` restored one path by selecting the whole backup volume (`RestoreSelection addfromvolume`), so a request for one file restored everything on the tape. This no longer happens. P5's CLI and REST cannot select one path of a backup version, so `restore --at` (and `restore_version` for a version on a tape in the library) now prints a full plan and the exact P5 GUI steps and starts no P5 job. Whole volumes are restored only by the explicit `restore_volume`. See `docs/restore.md`.
 
+### Index
+- `find_file` (CLI, MCP, web viewer) matches the name exactly by default (hash index, no scan; was a substring `LIKE '%x%'`, 55 s on 54M rows). Globs: `prefix*` uses the name index, a leading wildcard (`*x*` for substring) is a full scan and the result says so.
+- `index_sync` runs the mariadb client with `--unbuffered`, so PROGRESS lines in the log carry their real time.
+- Fix: `index_sync` phase "dirs" joined every version row of a directory to every version row of its parent, so renamed or moved directories multiplied the paths per level (33.8M paths for 3.69M directories, runs of more than 30 hours). Paths are now built from one row per directory eid (the newest version) in a temp table. After upgrading run `index_sync --client C --reset --yes`, then `--full`.
+- `index_sync` runs detached on the host by default and returns the log path; `--status` follows it, `--wait` keeps the foreground run. `--reset` clears one client's copy.
+
 ### Backup
 - New `p5_config_backup [--status] [--yes]` (MCP `p5_config_backup`): consistent copy of P5's configuration and all SQLite databases (found by file header, copied with `sqlite3 .backup`, `integrity_check` on each copy) plus a tar of the rest into `<backupDir>/p5-config/<stamp>/` with manifest and SHA256SUMS; flock, nice, ionice; P5 keeps running. Keeps the newest `p5ConfigBackupKeep` (default 7) verified copies, never touches `archiware-update-*`. `health`/`doctor` warn when the newest verified copy is older than 36 h. Guide: `docs/guides/p5-config-backup.md`.
 

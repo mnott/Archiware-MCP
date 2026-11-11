@@ -6,7 +6,7 @@ The web viewer is an optional component. Nothing else in archiware-mcp needs it.
 
 A small read-only web page next to the P5 web UI:
 
-- Search by file name (substring, or glob with `*` and `?`) across the tar catalogue and, once you have run `index_sync`, across P5's backup index too. See [index-and-search.md](index-and-search.md).
+- Search by file name (exact name, or glob with `*` and `?`; `*name*` for a substring) across the tar catalogue and, once you have run `index_sync`, across P5's backup index too. See [index-and-search.md](index-and-search.md).
 - Each version of a file shows where it can be fetched from: "on disk", "tape in library", "tape offline: <barcode>".
 - Sets, folder browse of a set, a detail page per file.
 - For every hit the exact CLI command to restore it, with the default destination. The page never restores anything itself; restores stay confirm-gated in the CLI / MCP (see [restore.md](restore.md)).
@@ -67,6 +67,7 @@ Options:
 | `--host H` | `viewerHost` from the config, else the P5 host (`sshHost`); local mode: this machine | Docker host (ssh target) |
 | `--dir D` | `viewerDir` from the config, else `/opt/catalog-viewer` | Install directory on that host |
 | `--data-dir D` | `<dir>/data/db` | Database files |
+| `--db-buffer-pool S` | existing `.env` value, else `1G` | InnoDB buffer pool of `catalog-db` (`DB_BUFFER_POOL`) |
 | `--p5-index D` | `<P5 config>/index/backup` | P5 backup index on the host (mounted read-only) |
 | `--pack-root D` | `packRoot` from the config | Pack root on the host (mounted read-only) |
 | `--subpath S` | none | Reverse-proxy sub-path; only adds an Apache example to the output |
@@ -130,6 +131,7 @@ Written by `viewer_deploy` (template: `web/.env.example`). Read by `docker compo
 | `PACK_ROOT` | placeholder path | Host path of the pack root, mounted read-only at `/packroot` |
 | `DB_DATA_DIR` | `./data/db` | Database files |
 | `CATALOG_UID`, `CATALOG_GID` | `1000` | The web container runs as this user so it can read `./secrets`; `viewer_deploy` writes the ids of the ssh user |
+| `DB_BUFFER_POOL` | `1G` | InnoDB buffer pool of `catalog-db`: about a third of free RAM (8G on a 50 GB host). MariaDB's own default of 128M makes the index sync many times slower. `viewer_deploy --db-buffer-pool 8G` sets it; a redeploy without the flag keeps the value already in `.env` |
 | `TZ` | `UTC` | Time zone |
 
 The defaults in the compose file are placeholders from the documentation ranges; set real values.

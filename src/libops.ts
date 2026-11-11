@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 /**
  * Library and restore workflow: slot layout per pool, rearranging, mail slot
  * import/export, restore finder, offsite view, P5 reconciliation and the
@@ -8,7 +9,7 @@
  * `reconcile` compares it with mtx.
  */
 
-import { beginGuard, destOf, finishGuard, type Safety } from "./restoreguard.js";
+import { beginGuard, finishGuard, type Safety } from "./restoreguard.js";
 import { indexPreview } from "./restorepreview.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -482,6 +483,12 @@ export async function offsiteFetchList(cfg: ArchiwareConfig, path: string) {
   return { path: r.path, fetchList: r.fetchList };
 }
 
+/** Where P5 writes a backup entry when relocating to `base`. A single file lands flat (verified live); folders are unverified: <base>/<folder name>/<entry>. */
+export function p5RestoreDest(base: string, path: string, kind: "file" | "dir", entry: string): string {
+  const flat = kind === "file" ? entry.slice(entry.lastIndexOf("/") + 1) : `${path.slice(path.lastIndexOf("/") + 1)}${entry.slice(path === "/" ? 0 : path.length)}`;
+  return posix.normalize(`${base}/${flat}`);
+}
+
 /**
  * Restore one chosen version (`at` = the start printed by restore_options, "YYYY-MM-DD HH:MM", or its unix btime)
  * of a path from a P5 BACKUP into a directory.
@@ -516,10 +523,13 @@ export async function restoreVersion(cfg: ArchiwareConfig, at: string, path: str
       sourceKey: `p5-backup:${cl}:${path}:${v.btime}`,
       source,
       inContainer: true,
-      files: pv.files.map((f) => ({ ...f, dest: destOf(g, f.dest) })),
+      files: pv.files.map((f) => ({ ...f, dest: p5RestoreDest(g.base, path, pv.kind, f.dest) })),
       totals: pv.totals,
       notes: [
-        "P5 lays the restored tree out as <destination>/<original absolute path>",
+        pv.kind === "file"
+          ? "layout (verified in a live P5 GUI restore with \"Relocate to directory\"): a single file lands flat as <destination>/<file name>, without its original directories"
+          : "layout of a restored FOLDER is unverified: shown as <destination>/<folder name>/<entry>; P5 may instead write the entries flat or under the original path. Check the destination after the restore",
+        "sizes are the P5 index size (files.db elements.size), which can differ slightly from the real file size (seen: 367790258 indexed vs 367790080 on disk); treat bytes and per-entry sizes as approximate",
         `preview from ${pv.from === "catalog-db" ? "the catalogue copy of the P5 backup index" : "P5's backup index"} at the chosen version${pv.kind === "dir" ? " (direct entries of the folder; subfolders are not expanded)" : ""}`,
       ],
     },
@@ -536,7 +546,7 @@ export async function restoreVersion(cfg: ArchiwareConfig, at: string, path: str
       `Restore > Backup: client ${cl}`,
       `navigate to ${path}${pv.kind === "dir" ? " (select the folder)" : ""}`,
       `pick the backup date ${v.start}`,
-      `restore to folder ${dest} (a relocate directory on the client; it must exist: re-run with --yes --plan <planId> to create it)`,
+      `tick "Relocate to directory" and REPLACE the folder field with ${dest}: P5 pre-fills it with the original directory of the file, and leaving it would overwrite the original (the folder must exist on the client: re-run with --yes --plan <planId> to create it)`,
       `keep the conflict policy: ${g.policy}`,
     ],
     volumesNeeded: v.volumes.map((x) => ({ volume: x.id, label: x.label, barcode: x.barcode, location: x.location })),

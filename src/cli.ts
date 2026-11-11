@@ -101,14 +101,14 @@ Commands:
   pack_status --set NAME   detached pack: tars done/total, bytes, current tar, rate, ETA, log tail
   pack_stop --set NAME     stop a detached pack after the current tar (needs --yes)
   catalog_sets           sets with tars, files, bytes, status
-  index_sync [--client C] [--full] [--detach] [--no-dtime]   copy P5's backup index (names, dirs, versions) into the catalogue db; incremental unless --full
+  index_sync [--client C] [--full] [--wait] [--no-dtime] [--status] [--reset --yes]   copy P5's backup index into the catalogue db; incremental unless --full. Runs detached on the host and returns the log path; --status follows it; --wait stays in the foreground; --reset clears the client's copy first (needed once after the dirs fix)
   index_status   index_sync state per client (last id/btime, rows), table sizes, detached runs with rows/s
   find_file <name|glob> [--client C] [--since YYYY-MM-DD] [--under /path] [--limit N]   every backed-up version of every matching file, each with all places to fetch it from, cheapest first
   restore_version <path> <versionKey> [--to original|<dir>] [--on-conflict refuse|rename|overwrite] [--force-sync] [--from <location id>] [--client C]   restore one version from its cheapest place; no --yes = preview with planId, then --yes --plan <id>
   catalog_search <pattern> [--set NAME] [--limit N]   find files (glob or substring) with tar, on-disk and tape location
   catalog_restore <path> --set NAME [--to original|<dir>] [--on-conflict ...]   extract one file from its tar (preview, then --yes --plan <id>)
   catalog_drop --set NAME                         delete a set's catalogue rows, not its tars (needs --yes)
-  viewer_deploy --network N --catalog-ip IP --db-ip IP [--host H] [--dir D] [--data-dir D] [--p5-index D] [--pack-root D] [--subpath S] [--viewer-user U] [--p5-base-url URL] [--tz Z]
+  viewer_deploy --network N --catalog-ip IP --db-ip IP [--host H] [--dir D] [--data-dir D] [--p5-index D] [--pack-root D] [--subpath S] [--viewer-user U] [--p5-base-url URL] [--tz Z] [--db-buffer-pool 8G]
                          deploy the catalogue viewer (web page + its own MariaDB + nightly dump) on a docker host (plan without --yes)
   viewer_status          viewer containers, health, database size, last dump, cache entries
   catalog_migrate --from <host[:port]> --user U --password-file F [--source-tls verify|skip-verify|off] [--force]   copy archive_catalog from an existing MySQL into the viewer's database; F is read on THIS machine; skip-verify for a self-signed source cert (plan without --yes)
@@ -131,7 +131,19 @@ Options:
   --force  override the "library busy" check on tape_* / clean_drive
 `;
 
-const VALUE_FLAGS = new Set(["drive", "plan", "status", "since", "limit", "pool", "level", "exception", "filter", "retention", "method", "body", "config", "job", "mail-slot", "at", "client", "days", "password-file", "server", "port", "tls", "sender", "user", "recipients", "set", "max", "into", "to", "on-conflict", "host", "dir", "data-dir", "network", "catalog-ip", "db-ip", "p5-index", "pack-root", "subpath", "viewer-user", "p5-base-url", "tz", "from", "source-tls", "under", ...Object.keys(SETUP_FLAGS)]);
+const VALUE_FLAGS = new Set(["drive", "plan", "status", "since", "limit", "pool", "level", "exception", "filter", "retention", "method", "body", "config", "job", "mail-slot", "at", "client", "days", "password-file", "server", "port", "tls", "sender", "user", "recipients", "set", "max", "into", "to", "on-conflict", "host", "dir", "data-dir", "network", "catalog-ip", "db-ip", "p5-index", "pack-root", "subpath", "viewer-user", "p5-base-url", "tz", "db-buffer-pool", "from", "source-tls", "under", ...Object.keys(SETUP_FLAGS)]);
+
+const BOOL_FLAGS = new Set(["all", "barcode", "check", "detach", "erase-known", "force-sync", "force", "full", "help", "job", "json", "mail", "no-dtime", "no-register", "replan", "rerun", "restart", "simulate", "skip-backup-check", "status", "version", "yes"]);
+
+/** Usage block of one command: its line in USAGE plus the indented continuation lines. */
+function usageOf(cmd: string): string {
+  const lines = USAGE.split("\n");
+  const i = lines.findIndex((l) => l.startsWith(`  ${cmd} `) || l === `  ${cmd}`);
+  if (i < 0) return USAGE;
+  let j = i + 1;
+  while (j < lines.length && /^ {10,}\S/.test(lines[j])) j++;
+  return lines.slice(i, j).join("\n");
+}
 
 function parseArgs(argv: string[]) {
   const flags = new Set<string>();
@@ -139,7 +151,8 @@ function parseArgs(argv: string[]) {
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a === "-h") flags.add("help");
+    else if (a.startsWith("--")) {
       const name = a.slice(2);
       flags.add(name);
       if (VALUE_FLAGS.has(name) && i + 1 < argv.length) values.set(name, argv[++i]);
@@ -415,6 +428,17 @@ async function main() {
   const argv = process.argv.slice(2);
   const { flags, values, positional } = parseArgs(argv);
   const cmd = positional[0];
+  // one place for every command: --help/-h prints usage and does nothing else; an unknown flag is an error (exit 2), never a silent run
+  const unknown = [...flags].filter((f) => !BOOL_FLAGS.has(f) && !VALUE_FLAGS.has(f));
+  if (unknown.length && !flags.has("help")) {
+    console.error(`unknown option ${unknown.map((f) => `--${f}`).join(", ")}${cmd ? ` for ${cmd}` : ""}\n\n${cmd ? usageOf(cmd) : USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (flags.has("help") && cmd && cmd !== "setup" && cmd !== "help") {
+    console.log(usageOf(cmd));
+    return;
+  }
   const json = flags.has("json");
   const yes = flags.has("yes");
   if (!cmd || cmd === "help" || cmd === "--help") {
@@ -576,7 +600,7 @@ async function main() {
       printResult("catalog_init", await cat.catalogInit(cfg), json);
       break;
     case "viewer_deploy":
-      printResult("viewer_deploy", await viewer.viewerDeploy(cfg, { host: values.get("host"), dir: values.get("dir"), dataDir: values.get("data-dir"), network: values.get("network"), catalogIp: values.get("catalog-ip"), dbIp: values.get("db-ip"), p5Index: values.get("p5-index"), packRoot: values.get("pack-root"), subpath: values.get("subpath"), viewerUser: values.get("viewer-user"), p5BaseUrl: values.get("p5-base-url"), tz: values.get("tz"), confirm: yes }), json);
+      printResult("viewer_deploy", await viewer.viewerDeploy(cfg, { host: values.get("host"), dir: values.get("dir"), dataDir: values.get("data-dir"), network: values.get("network"), catalogIp: values.get("catalog-ip"), dbIp: values.get("db-ip"), p5Index: values.get("p5-index"), packRoot: values.get("pack-root"), subpath: values.get("subpath"), viewerUser: values.get("viewer-user"), p5BaseUrl: values.get("p5-base-url"), tz: values.get("tz"), dbBufferPool: values.get("db-buffer-pool"), confirm: yes }), json);
       break;
     case "viewer_status":
       printResult("viewer_status", await viewer.viewerStatus(cfg), json);
@@ -603,7 +627,7 @@ async function main() {
       printResult("catalog_sets", await cat.catalogSets(cfg), json);
       break;
     case "index_sync":
-      printResult("index_sync", await idx.indexSync(cfg, { client: values.get("client"), full: flags.has("full"), detach: flags.has("detach"), noDtime: flags.has("no-dtime") }, cliProgress), json);
+      printResult("index_sync", await idx.indexSync(cfg, { client: values.get("client"), full: flags.has("full"), wait: flags.has("wait"), status: flags.has("status"), reset: flags.has("reset"), confirm: yes, noDtime: flags.has("no-dtime") }, cliProgress), json);
       break;
     case "index_status":
       printResult("index_status", await idx.indexStatus(cfg), json);

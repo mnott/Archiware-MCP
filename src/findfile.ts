@@ -61,9 +61,15 @@ export const versionKey = (mtime: number, size: number) => `${mtime}-${size}`;
 const stampText = (s: number) => new Date(s * 1000).toISOString().replace("T", " ").slice(0, 19);
 const escLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
-/** LIKE pattern: glob (* ?) anchored, otherwise substring. */
+/** LIKE pattern: glob (* ?) anchored; no wildcard = the literal text (exact match). Substring search is `*name*`. */
 export function likeOf(p: string): string {
-  return /[*?]/.test(p) ? escLike(p).replace(/\*/g, "%").replace(/\?/g, "_") : `%${escLike(p)}%`;
+  return escLike(p).replace(/\*/g, "%").replace(/\?/g, "_");
+}
+
+/** WHERE clause on `names` for a file-name argument: exact -> hash index, glob -> LIKE (prefix range when it starts literal). */
+export function nameCondition(base: string): { where: string; kind: "exact" | "prefix" | "scan" } {
+  if (!/[*?]/.test(base)) return { where: `h=UNHEX(LEFT(SHA2(${q(base)},256),32))`, kind: "exact" };
+  return { where: `name LIKE ${q(likeOf(base))}`, kind: /^[*?]/.test(base) ? "scan" : "prefix" };
 }
 
 export interface FindOpts {
@@ -111,7 +117,8 @@ export async function findFile(cfg: ArchiwareConfig, pattern: string, opts: Find
   if (!base) throw new P5Error("the pattern needs a file name part (it ends with /)");
   const fullCond = (expr: string) => (opts.exact ? `${expr} = ${q(pattern)}` : slash >= 0 ? `${expr} LIKE ${q(likeOf(pattern))}` : "1=1");
   const underCond = (expr: string) => (under ? `(${expr} = ${q(under)} OR ${expr} LIKE ${q(`${escLike(under)}/%`)})` : "1=1");
-  const nameWhere = opts.exact ? `h=UNHEX(LEFT(SHA2(${q(base)},256),32))` : `name LIKE ${q(likeOf(base))}`;
+  const nameCond = nameCondition(base);
+  const nameWhere = opts.exact ? `h=UNHEX(LEFT(SHA2(${q(base)},256),32))` : nameCond.where;
 
   const byPath = new Map<string, Map<string, FileVersion>>();
   const addVersion = (path: string, mtime: number, size: number, loc: FileLocation | null) => {
@@ -124,6 +131,10 @@ export async function findFile(cfg: ArchiwareConfig, pattern: string, opts: Find
   };
 
   // ---- P5 backup index copy
+  if (!opts.exact && nameCond.kind === "scan") {
+    const est = (await sql(cfg, `SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='names'`))[0]?.[0];
+    notes.push(`leading wildcard: full scan of ${est ?? "all"} names, slow`);
+  }
   const nameIds = (await sql(cfg, `SELECT id FROM names WHERE ${nameWhere} LIMIT 5000`)).map((r) => r[0]);
   if (nameIds.length === 5000) notes.push("more than 5000 distinct file names match; narrow the pattern");
   interface P5Row {

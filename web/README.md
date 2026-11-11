@@ -15,7 +15,7 @@ Files here:
 | File | Purpose |
 |---|---|
 | `docker-compose.yaml` | The three services; site values come from `.env` |
-| `.env.example` | Template for `.env` (network, IPs, host paths, user id, time zone) |
+| `.env.example` | Template for `.env` (network, IPs, host paths, user id, time zone, `DB_BUFFER_POOL`) |
 | `config/config.example.json` | Template for `config/config.json` (page settings) |
 | `secrets/secrets.example.json` | Template for `secrets/secrets.json` (database user, P5 REST user, login hash, session secret) |
 | `dump.sh` | The nightly dump loop of `catalog-dump` |
@@ -32,3 +32,7 @@ cp .env.example .env && cp config/config.example.json config/config.json
 # edit both, create secrets/ (see docs/web-viewer.md), then:
 docker compose up -d --build
 ```
+
+## Database memory
+
+`catalog-db` runs with `--innodb-buffer-pool-size=${DB_BUFFER_POOL:-1G}`. MariaDB's built-in default (128M) makes the index sync many times slower. Set `DB_BUFFER_POOL` in `.env` to about a third of the free RAM (for example `8G` on a 50 GB host), then `docker compose up -d`.

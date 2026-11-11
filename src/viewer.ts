@@ -41,6 +41,8 @@ export interface DeployOptions {
   viewerUser?: string;
   p5BaseUrl?: string;
   tz?: string;
+  /** MariaDB innodb_buffer_pool_size for catalog-db (e.g. 8G). Unset: keep the value of an existing .env, else the compose default 1G. */
+  dbBufferPool?: string;
   confirm: boolean;
 }
 
@@ -99,6 +101,7 @@ interface Resolved {
   viewerUser: string;
   p5BaseUrl: string;
   tz: string;
+  dbBufferPool: string;
 }
 
 function resolveDeploy(cfg: ArchiwareConfig, o: DeployOptions): Resolved {
@@ -123,6 +126,7 @@ function resolveDeploy(cfg: ArchiwareConfig, o: DeployOptions): Resolved {
     subpath: o.subpath ?? "",
     viewerUser: o.viewerUser ?? "viewer",
     p5BaseUrl: o.p5BaseUrl ?? "",
+    dbBufferPool: (o.dbBufferPool ?? "").trim(),
     tz: o.tz ?? "UTC",
   };
   const missing: string[] = [];
@@ -324,8 +328,11 @@ export async function viewerDeploy(cfg: ArchiwareConfig, o: DeployOptions) {
   const owned = { listen: 8080, p5BaseUrl: r.p5BaseUrl, p5RestUrl: cfg.restUrl, p5Client: "localhost", indexDir: "/p5index", mysqlHost: r.dbIp, mysqlPort: 3306, mysqlDatabase: "archive_catalog", packRoot: cfg.packRoot, packRootMount: "/packroot", packRootP5: cfg.packRootP5, mailSlots: cfg.mailSlots, cliName: "archiware", cacheTtlMinutes: cfg.cacheTtlMinutes };
   const webCfg = { ...(state.config ?? {}), ...owned };
   await put(h, `${r.dir}/config/config.json`, JSON.stringify(webCfg, null, 2) + "\n", "644");
-  const env = [`DOCKER_NETWORK=${r.network}`, `CATALOG_IP=${r.catalogIp}`, `CATALOG_DB_IP=${r.dbIp}`, `P5_INDEX_DIR=${r.p5Index}`, `PACK_ROOT=${r.packRoot}`, `DB_DATA_DIR=${r.dataDir}`, `TZ=${r.tz}`].join("\n") + "\n";
-  const wr = await runRemote(h, `cd ${shellQuote(r.dir)} && { cat; printf 'CATALOG_UID=%s\\nCATALOG_GID=%s\\n' "$(id -u)" "$(id -g)"; } > .env`, { input: env });
+  if (r.dbBufferPool && !/^\d+[KMGkmg]?$/.test(r.dbBufferPool)) throw new P5Error(`--db-buffer-pool must be a size like 512M or 8G, got "${r.dbBufferPool}"`);
+  const env = [`DOCKER_NETWORK=${r.network}`, `CATALOG_IP=${r.catalogIp}`, `CATALOG_DB_IP=${r.dbIp}`, `P5_INDEX_DIR=${r.p5Index}`, `PACK_ROOT=${r.packRoot}`, `DB_DATA_DIR=${r.dataDir}`, `TZ=${r.tz}`, ...(r.dbBufferPool ? [`DB_BUFFER_POOL=${r.dbBufferPool}`] : [])].join("\n") + "\n";
+  // no explicit value: carry DB_BUFFER_POOL over from the existing .env instead of dropping it
+  const keepPool = r.dbBufferPool ? "" : `{ grep '^DB_BUFFER_POOL=' .env 2>/dev/null || true; } > .env.pool && `;
+  const wr = await runRemote(h, `cd ${shellQuote(r.dir)} && ${keepPool}{ cat; [ -f .env.pool ] && cat .env.pool; printf 'CATALOG_UID=%s\\nCATALOG_GID=%s\\n' "$(id -u)" "$(id -g)"; } > .env.new && mv .env.new .env; rm -f .env.pool`, { input: env });
   if (wr.rc !== 0) throw new P5Error(`cannot write ${r.dir}/.env: ${wr.stderr}`);
   const up = await runRemote(h, `cd ${shellQuote(r.dir)} && docker compose up -d --build 2>&1 | tail -n 15`, { timeoutMs: 1_200_000 });
   if (up.rc !== 0) throw new P5Error(`docker compose up failed: ${up.stdout}${up.stderr}`);

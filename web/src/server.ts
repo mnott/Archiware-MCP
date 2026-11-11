@@ -367,7 +367,8 @@ interface WVersion {
   locs: WLoc[];
 }
 const escLike = (s: string): string => s.replace(/[\\%_]/g, (c) => `\\${c}`);
-const likeOf = (p: string): string => (/[*?]/.test(p) ? escLike(p).replace(/\*/g, "%").replace(/\?/g, "_") : `%${escLike(p)}%`);
+// glob (* ?) anchored; no wildcard = literal text (exact match). Substring search is *name*.
+const likeOf = (p: string): string => escLike(p).replace(/\*/g, "%").replace(/\?/g, "_");
 
 async function findFileWeb(pattern: string, under: string, limit: number): Promise<{ hits: { path: string; versions: WVersion[] }[]; limited: boolean; notes: string[] }> {
   const notes: string[] = [];
@@ -391,7 +392,12 @@ async function findFileWeb(pattern: string, under: string, limit: number): Promi
 
   // P5 backup index copy
   try {
-    const [nr] = await pool.query("SELECT id FROM names WHERE name LIKE ? LIMIT 5000", [likeOf(base)]);
+    // no wildcard: exact name through the hash index (no scan); prefix* uses ix_names_name; a leading wildcard is a full scan
+    const exactName = !/[*?]/.test(base);
+    if (/^[*?]/.test(base)) notes.push("Leading wildcard: full scan of all names, slow.");
+    const [nr] = exactName
+      ? await pool.query("SELECT id FROM names WHERE h=UNHEX(LEFT(SHA2(?,256),32)) LIMIT 5000", [base])
+      : await pool.query("SELECT id FROM names WHERE name LIKE ? LIMIT 5000", [likeOf(base)]);
     const ids = (nr as { id: number }[]).map((r) => r.id);
     if (ids.length === 5000) notes.push("More than 5000 distinct names match; narrow the pattern.");
     if (ids.length) {
