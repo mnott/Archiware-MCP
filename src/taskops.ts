@@ -250,6 +250,23 @@ export async function taskSetDirectories(cfg: ArchiwareConfig, task: string, dir
 
 export const ONCE_PREFIX = "mcp-once-";
 
+/** The temporary plan's event is parked this far in the future so the plan never fires on its own. */
+export const ONCE_PARK_SECONDS = 5 * 365 * 24 * 3600;
+const ONCE_FREQUENCY = "M 10 1 6";
+
+/** nsdchat that appends P5's `geterror` text to the thrown error (P5 prints nothing else for a failed call). */
+async function nsdchatE(cfg: ArchiwareConfig, args: string[]): Promise<string> {
+  try {
+    return await nsdchat(cfg, args);
+  } catch (e) {
+    if (!(e instanceof P5Error)) throw e;
+    const ge = (await nsdchatCalls(cfg, [["geterror"]]).catch(() => undefined))?.[0];
+    const detail = ge && ge.rc === 0 ? ge.out.trim() : "";
+    if (!detail || detail === "<empty>") throw e;
+    throw new P5Error(`${e.message}\ngeterror: ${detail}`, e.stderr);
+  }
+}
+
 /**
  * P5 has no BackupPlan/BackupTask method that submits a chosen subset of tasks,
  * so the tasks are copied into a temporary plan (same client, directories, filter)
@@ -291,29 +308,44 @@ export async function runTasksOnce(
     steps.push(["BackupTask", "<new task>", "client", s.client], ["BackupTask", "<new task>", "dirlist", ...s.dirs], ["BackupTask", "<new task>", "enable"]);
     if (s.filter && s.filter !== "none") steps.push(["BackupTask", "<new task>", "filter", s.filter]);
   }
-  steps.push(["BackupPlan", "<temp plan>", "newevent", usePool], ["CalendarEvent", "<new event>", "level", lvl], ["BackupPlan", "<temp plan>", "startnow"]);
+  steps.push(
+    ["BackupPlan", "<temp plan>", "newevent", usePool],
+    ["CalendarEvent", "<new event>", "level", lvl],
+    ["CalendarEvent", "<new event>", "frequency", ONCE_FREQUENCY], ["CalendarEvent", "<new event>", "firstrun", "<now + 5 years>"],
+    ["CalendarEvent", "<new event>", "frequency"], ["CalendarEvent", "<new event>", "firstrun"],
+    ["BackupPlan", "<temp plan>", "startnow"],
+  );
   const note = `Backs up task(s) ${tasks.join(", ")} of plan ${planId} ONCE (${level}, pool ${usePool}) via a temporary plan "${tmp}" holding copies of those tasks. The temporary plan stays until you run run_tasks_once_cleanup on it after the job finished.`;
   if (!confirm) return wouldRunSteps(cfg, steps, note);
 
-  const plan = (await nsdchat(cfg, ["BackupPlan", "create", tmp])).trim();
+  const plan = (await nsdchatE(cfg, ["BackupPlan", "create", tmp])).trim();
   if (!plan) throw new P5Error("BackupPlan create returned no plan id");
   try {
     for (const s of src) {
-      const task = (await nsdchat(cfg, ["BackupPlan", plan, "addtask"])).trim();
+      const task = (await nsdchatE(cfg, ["BackupPlan", plan, "addtask"])).trim();
       if (!task) throw new P5Error(`addtask on ${plan} returned no task`);
-      await nsdchat(cfg, ["BackupTask", task, "client", s.client]);
-      await nsdchat(cfg, ["BackupTask", task, "dirlist", ...s.dirs]);
-      await nsdchat(cfg, ["BackupTask", task, "enable"]);
-      if (s.filter && s.filter !== "none") await nsdchat(cfg, ["BackupTask", task, "filter", s.filter]);
+      await nsdchatE(cfg, ["BackupTask", task, "client", s.client]);
+      await nsdchatE(cfg, ["BackupTask", task, "dirlist", ...s.dirs]);
+      await nsdchatE(cfg, ["BackupTask", task, "enable"]);
+      if (s.filter && s.filter !== "none") await nsdchatE(cfg, ["BackupTask", task, "filter", s.filter]);
       const back = await readTask(cfg, task);
       if (!back.enabled || back.dirs.join("\n") !== s.dirs.join("\n")) throw new P5Error(`copy of task ${s.t} is not identical (enabled=${back.enabled}, dirs=${JSON.stringify(back.dirs)})`);
     }
     const before = new Set(parseTclList(out((await nsdchatCalls(cfg, [["BackupPlan", plan, "eventnames"]]))[0])));
-    await nsdchat(cfg, ["BackupPlan", plan, "newevent", usePool]);
+    await nsdchatE(cfg, ["BackupPlan", plan, "newevent", usePool]);
     const created = parseTclList(out((await nsdchatCalls(cfg, [["BackupPlan", plan, "eventnames"]]))[0])).filter((e) => !before.has(e));
     if (created.length !== 1) throw new P5Error(`expected one new event on ${plan}, found ${created.length}`);
-    await nsdchat(cfg, ["CalendarEvent", created[0], "level", lvl]);
-    const jobs = (await nsdchat(cfg, ["BackupPlan", plan, "startnow"])).trim();
+    await nsdchatE(cfg, ["CalendarEvent", created[0], "level", lvl]);
+    // A fresh event has frequency "<empty>" and firstrun 0, and startnow then fails ("could not schedule startnow").
+    // Park it far in the future so it also never fires by itself.
+    const firstrun = Math.floor(Date.now() / 1000) + ONCE_PARK_SECONDS;
+    await nsdchatE(cfg, ["CalendarEvent", created[0], "frequency", ONCE_FREQUENCY]);
+    await nsdchatE(cfg, ["CalendarEvent", created[0], "firstrun", String(firstrun)]);
+    const sched = await nsdchatCalls(cfg, [["CalendarEvent", created[0], "frequency"], ["CalendarEvent", created[0], "firstrun"]]);
+    if (out(sched[0]) !== ONCE_FREQUENCY || out(sched[1]) !== String(firstrun)) {
+      throw new P5Error(`event ${created[0]} did not keep its schedule: frequency=${JSON.stringify(out(sched[0]))} (wanted "${ONCE_FREQUENCY}"), firstrun=${JSON.stringify(out(sched[1]))} (wanted ${firstrun})`);
+    }
+    const jobs = (await nsdchatE(cfg, ["BackupPlan", plan, "startnow"])).trim();
     return {
       confirmationRequired: false as const,
       tempPlan: plan,

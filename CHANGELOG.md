@@ -9,6 +9,12 @@
 - `index_sync` runs the mariadb client with `--unbuffered`, so PROGRESS lines in the log carry their real time.
 - Fix: `index_sync` phase "dirs" joined every version row of a directory to every version row of its parent, so renamed or moved directories multiplied the paths per level (33.8M paths for 3.69M directories, runs of more than 30 hours). Paths are now built from one row per directory eid (the newest version) in a temp table. After upgrading run `index_sync --client C --reset --yes`, then `--full`.
 - `index_sync` runs detached on the host by default and returns the log path; `--status` follows it, `--wait` keeps the foreground run. `--reset` clears one client's copy.
+- Fix: the root directory (eid = peid) made the recursive path query of phase "dirs" loop until the depth limit; it is excluded.
+- Fix: `index_sync` read P5's live `files.db` with `immutable=1`, which fails ("database disk image is malformed") while P5 writes the index. Each phase now reads a private copy (`cp` of the db and its WAL, never the `-shm`; `quick_check`, up to 3 attempts, free space checked first); the source is never opened by SQLite.
+
+### Fixes
+- Restore preview for a P5 backup version: a single file is shown where P5 puts it with "Relocate to directory" (`<destination>/<name>`), the folder layout is marked unverified, the size from P5's index is marked approximate, and the GUI steps say to replace the folder P5 pre-fills (the original directory).
+- `run_tasks_once` / `run-once` failed with exit 100 ("cli: could not schedule startnow for the plan"): the new event of the temporary plan had no frequency and firstrun 0. It now gets frequency `M 10 1 6` and a first run five years ahead (read back and verified) before `startnow`, so the plan also never fires by itself. nsdchat failures in this flow now include P5's `geterror` text. The dry-run step list shows the new calls.
 
 ### Backup
 - New `p5_config_backup [--status] [--yes]` (MCP `p5_config_backup`): consistent copy of P5's configuration and all SQLite databases (found by file header, copied with `sqlite3 .backup`, `integrity_check` on each copy) plus a tar of the rest into `<backupDir>/p5-config/<stamp>/` with manifest and SHA256SUMS; flock, nice, ionice; P5 keeps running. Keeps the newest `p5ConfigBackupKeep` (default 7) verified copies, never touches `archiware-update-*`. `health`/`doctor` warn when the newest verified copy is older than 36 h. Guide: `docs/guides/p5-config-backup.md`.
