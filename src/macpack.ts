@@ -8,22 +8,28 @@
  * <OUT>/<archive without .tar.zst>.deleted.txt.gz (one relative path per line, gzip). A rebase marks the old
  * base superseded and removes the old diffs' rows from the sqlite (and their tar files from OUT).
  *
- * Host-script / bulk-path design (a real catalogue is 7 GB / millions of rows):
- * - Two bash scripts run on the P5 host per import. Each takes its mysql client as a COMMAND STRING ($1,
- *   MYSQLC): production passes `docker exec -i <container> sh -c 'exec "$(command -v mariadb || command -v mysql)" "$@"' sql
- *   --defaults-extra-file=/dev/stdin ...` with the credentials file redirected in (`< <cnf>` — never read or
- *   printed here), exactly like pack's TAR_SCRIPT; a test passes `mysql --no-defaults -S <socket> -uroot ...`
- *   pointing at a local mysqld. The scripts also take the database name, so they are self-contained.
- * - BULK: `sqlite3 -separator '\t'` streams the files of the NEW archives; SQL replace() escapes backslash,
- *   tab and newline (\t \n \r) so the stream survives MySQL's default ESCAPED BY '\\'. awk turns the stream
- *   into multi-row INSERTs (5000 rows per statement) into a real keyless staging table mp_stage_<set>_f with
- *   session unique_checks=0 foreign_key_checks=0; gzcat reads each new diff's .deleted.txt.gz sidecar into
- *   deleted=1 rows the same way. The SQL goes to one file, `docker cp` + `-e "source"` like pack does.
- * - APPLY is ONE transaction: set-based INSERT..SELECT from staging into tars / entries, dirs (hash-unique)
- *   with the full ancestor chain via a recursive CTE, entries.dir_id, derived supersession, sync of
- *   `superseded` for existing archives; then DROP of the staging tables. A crash leaves nothing half-written
- *   (the next run redoes it); the staging tables are also dropped at the start so an earlier crashed run
- *   cannot leave stale rows.
+ * Host-script / bulk-path design (a real catalogue is 7 GB / millions of rows). One bash script
+ * (IMPORT_SCRIPT) runs on the P5 host per set and never moves rows through this client:
+ * - MYSQLC: the script takes its database client from the caller as a shell command string that is eval'd
+ *   with $SQLFILE set (it must run that file). Production: `docker cp` the file into the catalogue container and
+ *   `mysql -e "source <file>"` with the credentials file only redirected into the client (exactly like pack's
+ *   TAR_SCRIPT, never read or printed); a test passes `mysql --no-defaults -S <socket> ... < "$SQLFILE"`.
+ * - EXPORT: `sqlite3` streams the files of the NEW archives only (IN list of names). The SQL string quoting
+ *   (backslash, quote, tab, newline, CR) is done inside sqlite with replace(), so one path can never break the
+ *   line stream and MySQL's default backslash escapes read it back; iconv -c drops invalid UTF-8. awk only
+ *   batches the lines into multi-row INSERTs (5000 rows per statement) into the keyless staging table
+ *   mp_stage_<set> (session unique_checks=0 foreign_key_checks=0). Sidecar deletions of the new diffs are read
+ *   with gunzip and become deleted=1 rows (size 0, mtime NULL) the same way. The archives table (all
+ *   archives, small) goes to mp_stage_<set>_a.
+ * - PREPARE (outside the transaction, staging only): basename, directory path and directory hash of every
+ *   staged row; a recursive CTE over the distinct directories yields every directory plus all ancestors.
+ * - APPLY is ONE transaction of DML only (no DDL, which would commit implicitly): set row, tars of the new
+ *   archives, dirs (INSERT IGNORE by hash) with parent_id, entries with dir_id, `superseded` synced from the
+ *   source, derived supersession. A crash rolls everything back, so tars never exist without entries; the next
+ *   run redoes it. The staging tables are dropped first (stale ones of a crashed run) and at the end.
+ * - Derived supersession, applied after every import: (b) a tar that is no longer in the source catalogue gets
+ *   the packed_at of the next base of its unit, else NOW(); (a) a diff is superseded at the packed_at of the next
+ *   archive (any kind) of its set+unit (cumulative diffs: only the newest one counts). Only where superseded IS NULL.
  */
 
 import type { ArchiwareConfig, MacPackSet } from "./config.js";
@@ -32,113 +38,121 @@ import { parentPathSql, pathHashSql } from "./indexschema.js";
 import { P5Error, shellQuote } from "./transport.js";
 
 const noProgress: Progress = () => undefined;
-const SET_RE = /^[A-Za-z0-9._-]+$/;
 
-/** staging table names of one set (real tables, dropped by the import). Dots in a set name become underscores in table names. */
-const stageT = (set: string) => {
-  const p = set.replaceAll(".", "_");
-  return { files: `mp_stage_${p}_f`, archives: `mp_stage_${p}_a` };
+/** archive names go into a sqlite IN list on the host: only plain path characters */
+const SET_RE = /^[A-Za-z0-9._-]+$/;
+const ARCHIVE_RE = /^[A-Za-z0-9._/+@=,:-]+$/;
+/** rows per multi-row INSERT of the staging load */
+const BATCH_ROWS = 5000;
+
+/** staging table names of one set (real tables, dropped by the import). Dots in a set name become underscores. */
+export const stageTables = (set: string) => {
+  const p = set.replaceAll(".", "_").replaceAll("-", "_");
+  return { files: `mp_stage_${p}`, archives: `mp_stage_${p}_a` };
+};
+
+/** sqlite expression: SQL string literal of column/expression x (backslash, quote, tab, newline, CR escaped). */
+const sqQ = (x: string): string =>
+  `char(39)||replace(replace(replace(replace(replace(${x},char(92),char(92,92)),char(39),char(39,39)),char(9),char(92)||'t'),char(10),char(92)||'n'),char(13),char(92)||'r')||char(39)`;
+
+/** The sqlite statement listing every archive as a SQL row tuple (all archives; small). */
+export const archivesRowsSql = `SELECT '(' || ${sqQ("archive")} || ',' || ifnull(${sqQ("unit")},'NULL') || ',' || ifnull(${sqQ("kind")},'NULL') || ',' || ifnull(bytes,0) || ',' || ifnull(files,0) || ',' || ifnull(${sqQ("sha256")},'NULL') || ',' || ifnull(${sqQ("created")},'NULL') || ',' || ifnull(${sqQ("superseded")},'NULL') || ')' FROM archives ORDER BY archive`;
+
+/** The sqlite statement streaming the files of the archives in @IN@ as SQL row tuples. */
+export const filesRowsSql = `SELECT '(' || ${sqQ("archive")} || ',' || ${sqQ("path")} || ',' || ifnull(size,0) || ',' || ifnull(CAST(mtime AS INTEGER),'NULL') || ',0)' FROM files WHERE archive IN (@IN@)`;
+
+/** SQL building the staging tables (run before the load; drops stale ones). */
+export const stageDdl = (st: { files: string; archives: string }): string => `SET SESSION sql_mode=''; SET SESSION unique_checks=0; SET SESSION foreign_key_checks=0;
+DROP TABLE IF EXISTS ${st.files}; DROP TABLE IF EXISTS ${st.archives}; DROP TABLE IF EXISTS ${st.files}_d;
+CREATE TABLE ${st.files}(archive VARCHAR(255) NOT NULL, path VARCHAR(4096) NOT NULL, size BIGINT UNSIGNED NOT NULL, mtime_epoch BIGINT NULL, deleted TINYINT NOT NULL DEFAULT 0, basename VARCHAR(255) NULL, dir VARCHAR(4096) NULL, dir_h BINARY(16) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE ${st.archives}(archive VARCHAR(255) NOT NULL, unit VARCHAR(190) NULL, kind VARCHAR(8) NULL, bytes BIGINT UNSIGNED NOT NULL, files BIGINT UNSIGNED NOT NULL, sha256 CHAR(64) NULL, created VARCHAR(20) NULL, superseded VARCHAR(20) NULL, KEY (archive)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`;
+
+/** SQL preparing the staged rows (outside the transaction; staging tables only). */
+export const prepareSql = (st: { files: string; archives: string }): string => {
+  const dirOf = "IF(LOCATE('/', path)>0, LEFT(path, CHAR_LENGTH(path)-CHAR_LENGTH(SUBSTRING_INDEX(path,'/',-1))-1), '')";
+  return `SET SESSION sql_mode='';
+UPDATE ${st.files} SET basename=SUBSTRING_INDEX(path,'/',-1), dir=${dirOf};
+UPDATE ${st.files} SET dir_h=${pathHashSql("dir")};
+CREATE TABLE ${st.files}_d(path TEXT NOT NULL, h BINARY(16) NOT NULL, PRIMARY KEY (h)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT IGNORE INTO ${st.files}_d(path,h) WITH RECURSIVE d(p) AS (SELECT '' UNION SELECT DISTINCT dir FROM ${st.files} UNION SELECT ${parentPathSql("d.p")} FROM d WHERE ${parentPathSql("d.p")} IS NOT NULL) SELECT p, ${pathHashSql("p")} FROM d;`;
+};
+
+/** SQL of the apply transaction (DML only). */
+export const applySql = (st: { files: string; archives: string }, setName: string, source: string, outDir: string): string => {
+  const sn = q(setName);
+  return `SET SESSION sql_mode=''; SET SESSION unique_checks=0; SET SESSION foreign_key_checks=0;
+START TRANSACTION;
+INSERT IGNORE INTO sets(name, source_root, pack_root, status) VALUES (${sn}, ${q(source)}, ${q(outDir)}, 'packed');
+UPDATE sets SET pack_root=${q(outDir)}, status='packed' WHERE name=${sn};
+SET @sid=(SELECT id FROM sets WHERE name=${sn});
+INSERT INTO tars(set_id,name,path,bytes,files,sha256,kind,unit,packed_at,superseded)
+  SELECT @sid, a.archive, CONCAT(${q(outDir + "/")}, a.archive), a.bytes, a.files, a.sha256, a.kind, a.unit, a.created, IF(a.superseded IS NULL, NULL, CONCAT(LEFT(a.superseded,10),' 00:00:00'))
+  FROM ${st.archives} a WHERE NOT EXISTS (SELECT 1 FROM tars t WHERE t.set_id=@sid AND t.name=a.archive);
+INSERT IGNORE INTO dirs(path,h) SELECT path,h FROM ${st.files}_d;
+UPDATE dirs c JOIN ${st.files}_d m ON m.h=c.h JOIN dirs p ON p.h=${pathHashSql(parentPathSql("c.path"))} SET c.parent_id=p.id WHERE c.path NOT IN ('','/');
+INSERT INTO entries(set_id,tar_id,path,basename,size,mtime,dir_id,deleted)
+  SELECT @sid, t.id, f.path, f.basename, IF(f.deleted=1,0,f.size), IF(f.deleted=1 OR f.mtime_epoch IS NULL, NULL, FROM_UNIXTIME(f.mtime_epoch)), d.id, f.deleted
+  FROM ${st.files} f JOIN tars t ON t.set_id=@sid AND t.name=f.archive JOIN dirs d ON d.h=f.dir_h;
+UPDATE tars t JOIN ${st.archives} a ON a.archive=t.name SET t.superseded=CONCAT(LEFT(a.superseded,10),' 00:00:00') WHERE t.set_id=@sid AND a.superseded IS NOT NULL AND NOT (t.superseded <=> CONCAT(LEFT(a.superseded,10),' 00:00:00'));
+UPDATE tars t JOIN (SELECT t2.id, MIN(b.packed_at) np FROM tars t2 LEFT JOIN tars b ON b.set_id=t2.set_id AND b.unit<=>t2.unit AND b.kind='base' AND b.packed_at>t2.packed_at WHERE t2.set_id=@sid GROUP BY t2.id) x ON x.id=t.id
+  SET t.superseded=COALESCE(x.np, NOW()) WHERE t.set_id=@sid AND t.superseded IS NULL AND NOT EXISTS (SELECT 1 FROM ${st.archives} a WHERE a.archive=t.name);
+UPDATE tars t JOIN (SELECT t2.id, MIN(nx.packed_at) np FROM tars t2 JOIN tars nx ON nx.set_id=t2.set_id AND nx.unit<=>t2.unit AND nx.packed_at>t2.packed_at WHERE t2.set_id=@sid AND t2.kind='diff' GROUP BY t2.id) x ON x.id=t.id
+  SET t.superseded=x.np WHERE t.set_id=@sid AND t.kind='diff' AND t.superseded IS NULL;
+COMMIT;`;
 };
 
 // ---------------------------------------------------------------------------
-// host scripts
+// host script
 // ---------------------------------------------------------------------------
 
 /**
- * Reads the mac-pack sqlite and fills the staging tables: full archive rows of the NEW archives (args 7+),
- * their files (tab stream, SQL-escaped) and the deleted paths of their .deleted.txt.gz sidecars. The client
- * The client command (words before `--`) is run unquoted: it reads SQL on stdin, --database selects the catalogue db through it.
- * Args: MYSQLC ARG... -- SQLITE OUT DB STAGES STAGEA [archive...] — everything before `--` is the client
- * command (so a caller can pass `mysql ... < cnf` as several words; it is run unquoted).
+ * Args: MYSQLC SQLITE OUT DDL_SQL PREPARE_SQL APPLY_SQL DROP_SQL ARCHIVES_SELECT FILES_SELECT STAGE_FILES STAGE_ARCHIVES [new archive...]
+ * (the new archives). MYSQLC is eval'd with $SQLFILE set. Prints `EXPORTED <archives> <rows>` and `APPLIED`.
  */
-export const EXPORT_SCRIPT = String.raw`
+export const IMPORT_SCRIPT = String.raw`
 export LC_ALL=C
-MYSQLC="$1"; shift
-while [ "$1" != "--" ]; do MYSQLC="$MYSQLC $1"; shift; done; shift
 set -f
-SQLITE="$1"; OUT="$2"; DB="$3"; ST="$4"; SA="$5"; shift 5
+MYSQLC="$1"; SQLITE="$2"; OUT="$3"; DDL="$4"; PREP="$5"; APPLY="$6"; DROP="$7"; ARCH_Q="$8"; FILES_Q="$9"; shift 9; STF="$1"; STA="$2"; shift 2
 [ -f "$SQLITE" ] || { echo "mac-pack catalogue not found: $SQLITE" >&2; exit 3; }
-sqlite3 "$SQLITE" "SELECT 1" >/dev/null || { echo "not a readable sqlite: $SQLITE" >&2; exit 3; }
 d=$(mktemp -d /tmp/macpack.XXXXXX) || exit 2
 trap 'rm -rf "$d"' EXIT
-printf '%s\n' "$@" > "$d/newwant"
-# staging tables (dropped first: a crashed earlier run must not leave rows behind)
-"$MYSQLC" --database="$DB" -e "SET SESSION sql_mode=''; SET SESSION unique_checks=0; SET SESSION foreign_key_checks=0; DROP TABLE IF EXISTS \${ST}; DROP TABLE IF EXISTS \${SA}; CREATE TABLE \${ST}(archive VARCHAR(255) NOT NULL, path VARCHAR(4096) NOT NULL, basename VARCHAR(255) NOT NULL, size BIGINT UNSIGNED NOT NULL, mtime DATETIME NULL, deleted TINYINT NOT NULL DEFAULT 0) ENGINE=InnoDB; CREATE TABLE \${SA}(archive VARCHAR(255) NOT NULL, unit VARCHAR(190) NULL, kind VARCHAR(8) NULL, bytes BIGINT UNSIGNED NOT NULL, files BIGINT UNSIGNED NOT NULL, sha256 CHAR(64) NULL, packed_at DATETIME NULL, superseded DATETIME NULL) ENGINE=InnoDB;" >/dev/null || { echo "cannot create the staging tables" >&2; exit 4; }
-# archive rows of the new archives: created 'YYYY-MM-DD HH:MM:SS' -> datetime, superseded 'YYYY-MM-DD' -> +00:00:00
-sqlite3 -separator '|' "$SQLITE" "SELECT archive, COALESCE(unit,''), kind, bytes, files, COALESCE(sha256,''), COALESCE(created,''), COALESCE(superseded,'') FROM archives" | awk -F'|' 'NR==FNR{want[$1]=1;next} want[$1]{c=$7; gsub(/[:-]/," ",c); s=$8; printf "(%s,%s,%s,%s,%s,%s,\047%s\047,%s)\n", "\047" $1 "\047", ($2==""?"NULL":"\047" $2 "\047"), $3, $4, $5, ($6==""?"NULL":"\047" $6 "\047"), c " 00:00:00", (s==""?"NULL":"\047" s " 00:00:00\047") }' "$d/newwant" - > "$d/a.rows"
-{ echo "SET autocommit=0;"; echo "START TRANSACTION;"; if [ -s "$d/a.rows" ]; then printf 'INSERT INTO %s(archive,unit,kind,bytes,files,sha256,packed_at,superseded) VALUES ' "$SA"; paste -sd, "$d/a.rows"; echo ";"; fi; echo "COMMIT;"
-} > "$d/a.sql"
-"$MYSQLC" --database="$DB" < "$d/a.sql" >/dev/null || { echo "archive rows insert failed" >&2; exit 5; }
-# files of the new archives: tab stream, SQL-escaped so ESCAPED BY '\\' reads it back (\t \n \r)
-sqlite3 -separator '\t' "$SQLITE" "SELECT archive, path, size, mtime FROM files WHERE archive IN (SELECT archive FROM archives)" | awk -F'\t' 'NR==FNR{want[$1]=1;next} want[$1]{gsub(/\\/,"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\",$2); gsub(/\t/,"\\\\t",$2); gsub(/\n/,"\\\\n",$2); gsub(/\r/,"\\\\r",$2); b=$2; sub(/.*\//,"",b); printf "(%s,%s,%s,%s,%s,0)\n", "\047" $1 "\047", "\047" $2 "\047", "\047" b "\047", $3, ((NF>=4 && $4 ~ /^[0-9]+$/) ? "FROM_UNIXTIME(" $4 ")" : "NULL") }' "$d/newwant" - > "$d/f.rows"
-# sidecar deletions of the new diffs: one deleted path per line, size 0, mtime NULL
-while IFS= read -r a; do
-  sfx=$(printf '%s' "$a" | sed 's/\.tar\.[A-Za-z0-9]*$//; s/\.tar$//')
-  gz="$OUT/$sfx.deleted.txt.gz"
-  [ -f "$gz" ] || continue
-  gunzip -c "$gz" | awk -v A="$a" '{gsub(/\\/,"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"); gsub(/\t/,"\\\\t"); gsub(/\n/,"\\\\n"); gsub(/\r/,"\\\\r"); if (length($0)>0) { b=$0; sub(/.*\//,"",b); printf "(%s,%s,%s,0,NULL,1)\n", "\047" A "\047", "\047" $0 "\047", "\047" b "\047" }}' >> "$d/f.rows"
-done < "$d/newwant"
-# multi-row INSERTs, 5000 rows per statement
-awk -v SA="$SA" 'function flush(){ if(n>0) print ";" ; n=0 } { if(n%5000==0){ flush(); printf "INSERT INTO %s(archive,path,basename,size,mtime,deleted) VALUES %s", SA, $0; n=1 } else { printf ",%s", $0; n++ } } END{flush()}' "$d/f.rows" > "$d/f.sql"
-{ echo "SET autocommit=0;"; echo "START TRANSACTION;"; cat "$d/f.sql"; echo "COMMIT;"; } > "$d/f2.sql"
-if [ -s "$d/f.sql" ]; then "$MYSQLC" --database="$DB" < "$d/f2.sql" >/dev/null || { echo "files insert failed" >&2; exit 6; }; fi
-echo "EXPORTED $(wc -l < "$d/a.rows" | tr -d ' ') $(wc -l < "$d/f.rows" | tr -d ' ')"
-`;
-
-/**
- * Applies everything in ONE transaction: tars + entries from the staging tables, dirs (hash-unique) with all
- * ancestors and parent_id, entries.dir_id, derived supersession, sync of `superseded` for existing archives;
- * then drops the staging tables (the set row is created here, in the same transaction). Args: MYSQLC ARG... -- DB SET OUT STAGES STAGEA
- */
-export const APPLY_SCRIPT = String.raw`
-export LC_ALL=C
-MYSQLC="$1"; shift
-while [ "$1" != "--" ]; do MYSQLC="$MYSQLC $1"; shift; done; shift
-set -f
-DB="$1"; SETN="$2"; OUT="$3"; ST="$4"; SA="$5"
-T="mp_tmp_\${ST}_tars"; D="mp_tmp_\${ST}_dirs"; S="mp_\${ST}_set"
-E="IF(LOCATE('/', f.path)>0, LEFT(f.path, CHAR_LENGTH(f.path)-CHAR_LENGTH(SUBSTRING_INDEX(f.path,'/',-1))-1), '')"
-{
-  echo "SET autocommit=0;"
-  echo "START TRANSACTION;"
-  echo "SET SESSION sql_mode=''; SET SESSION unique_checks=0; SET SESSION foreign_key_checks=0;"
-  # the set row (created if missing)
-  echo "INSERT IGNORE INTO $S(name, source_root, pack_root, status) VALUES ('$SETN', CONCAT('macpack:', '$SETN'), '$OUT', 'packed');"
-  echo "UPDATE sets SET status='packed', pack_root='$OUT' WHERE name='$SETN';"
-  echo "DROP TABLE IF EXISTS $T;"
-  echo "CREATE TABLE $T(id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, archive VARCHAR(255) NOT NULL, UNIQUE KEY ua (archive)) ENGINE=InnoDB;"
-  # tars: new archives only (path = OUT + '/' + archive); the auto-increment ids are this run's tar ids
-  echo "INSERT INTO tars(set_id,name,path,bytes,files,sha256,kind,unit,packed_at,superseded) SELECT $S.id, a.archive, CONCAT('$OUT/', a.archive), a.bytes, a.files, a.sha256, a.kind, a.unit, a.packed_at, a.superseded FROM $SA a LEFT JOIN tars t ON t.set_id=$S.id AND t.name=a.archive WHERE t.id IS NULL;"
-  echo "INSERT INTO $T(archive) SELECT a.archive FROM $SA a JOIN tars t ON t.set_id=$S.id AND t.name=a.archive;"
-  # entries: path/basename/size/mtime/deleted from staging, tar by archive name
-  echo "INSERT INTO entries(set_id,tar_id,path,basename,size,mtime,deleted) SELECT $S.id, t.id, f.path, f.basename, f.size, f.mtime, f.deleted FROM $ST f JOIN $T tr ON tr.archive=f.archive JOIN tars t ON t.set_id=$S.id AND t.name=tr.archive;"
-  # dirs: every directory of every entry plus all ancestors (recursive), INSERT IGNORE by hash; '' is the root row
-  echo "DROP TABLE IF EXISTS $D;"
-  echo "CREATE TABLE $D(id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, path TEXT NOT NULL, h BINARY(16) NOT NULL, UNIQUE KEY uh (h)) ENGINE=InnoDB;"
-  echo "INSERT IGNORE INTO $D(path,h) WITH RECURSIVE d(p) AS (SELECT $E FROM $ST UNION ALL SELECT ${parentPathSql("d.p")} FROM d WHERE ${parentPathSql("d.p")} IS NOT NULL AND d.p NOT IN ('','/')) SELECT DISTINCT p, ${pathHashSql("p")} FROM d;"
-  echo "INSERT IGNORE INTO dirs(path,h) SELECT path,h FROM $D;"
-  # parent chain: every dir row of this import (its ancestors exist now; the '' row keeps NULL parent)
-  echo "UPDATE dirs c JOIN $D m ON m.h=c.h JOIN dirs p ON p.h=${pathHashSql(parentPathSql("c.path"))} SET c.parent_id=p.id WHERE c.path NOT IN ('','/');"
-  # link entries to their directory
-  echo "UPDATE entries e JOIN $ST f ON f.path=e.path AND f.basename=e.basename JOIN $D m ON m.h=${pathHashSql("IF(LOCATE('/', e.path)>0, LEFT(e.path, CHAR_LENGTH(e.path)-CHAR_LENGTH(SUBSTRING_INDEX(e.path,'/',-1))-1), '')")} SET e.dir_id=m.id WHERE e.set_id=$S.id AND e.dir_id IS NULL;"
-  # derived supersession (a): a diff is superseded at the packed_at of the next archive (any kind) of its set+unit
-  echo "UPDATE tars t JOIN tars nx ON nx.set_id=t.set_id AND nx.unit<=>t.unit AND nx.packed_at>t.packed_at SET t.superseded=nx.packed_at WHERE t.set_id=$S.id AND t.kind='diff' AND t.superseded IS NULL;"
-  # derived supersession (b): a tar mac-pack removed (not in its archives table anymore, or superseded there)
-  echo "UPDATE tars t LEFT JOIN $SA sa ON sa.archive=t.name SET t.superseded=COALESCE((SELECT MIN(b.packed_at) FROM tars b WHERE b.set_id=$S.id AND b.unit<=>t.unit AND b.kind='base' AND b.packed_at>t.packed_at), NOW()) WHERE t.set_id=$S.id AND t.superseded IS NULL AND (sa.archive IS NULL OR sa.superseded IS NOT NULL);"
-  # sync superseded of existing archives from the source (new rows already carry it)
-  echo "UPDATE tars t JOIN $SA sa ON sa.archive=t.name SET t.superseded=sa.superseded WHERE t.set_id=$S.id AND t.id NOT IN (SELECT id FROM $T);"
-  echo "COMMIT;"
-  echo "DROP TABLE IF EXISTS $ST; DROP TABLE IF EXISTS $SA; DROP TABLE IF EXISTS $D; DROP TABLE IF EXISTS $T;"
-} > "/tmp/macpack-apply-$$.sql"
-"$MYSQLC" --database="$DB" < "/tmp/macpack-apply-$$.sql" >/dev/null
-rc=$?
-rm -f "/tmp/macpack-apply-$$.sql"
-if [ "$rc" -ne 0 ]; then echo "apply failed (mysql rc=$rc); nothing was committed, rerun to redo" >&2; exit 8; fi
+my() { SQLFILE="$1"; eval "$MYSQLC"; }
+run() { printf '%s\n' "$2" > "$d/$1.sql"; my "$d/$1.sql" >/dev/null || { echo "step $1 failed" >&2; return 1; }; }
+batch() { awk -v T="$1" -v N=${BATCH_ROWS} 'n % N == 0 { if (n > 0) print ";"; printf "INSERT INTO %s VALUES %s", T, $0; n++; next } { printf ",%s", $0; n++ } END { if (n > 0) print ";" }'; }
+in=$(printf "'%s'," "$@" | sed 's/,$//')
+run ddl "$DDL" || exit 4
+# archives table (all archives; small)
+sqlite3 "$SQLITE" "$ARCH_Q" | iconv -c -f UTF-8 -t UTF-8 | batch "$STA" > "$d/a.body"
+{ echo "SET SESSION sql_mode=''; SET autocommit=0;"; cat "$d/a.body"; echo "COMMIT;"; } > "$d/a.sql"
+my "$d/a.sql" >/dev/null || { echo "archive rows insert failed" >&2; exit 5; }
+# files of the new archives (quoting done in sqlite) + sidecar deletions
+: > "$d/f.rows"
+if [ "$#" -gt 0 ]; then
+  sqlite3 "$SQLITE" "$(printf '%s' "$FILES_Q" | sed "s|@IN@|$in|")" | iconv -c -f UTF-8 -t UTF-8 >> "$d/f.rows"
+  for a in "$@"; do
+    sfx=$(printf '%s' "$a" | sed 's/\.tar\.[A-Za-z0-9]*$//')
+    gz="$OUT/$sfx.deleted.txt.gz"
+    [ -f "$gz" ] || continue
+    gunzip -c "$gz" | iconv -c -f UTF-8 -t UTF-8 | awk -v A="$a" 'function esc(s,  r, i, c) { r = ""; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "\\") r = r "\\\\"; else if (c == "\047") r = r "\047\047"; else if (c == "\t") r = r "\\t"; else if (c == "\r") r = r "\\r"; else r = r c } return r } length($0) > 0 { printf "(\047%s\047,\047%s\047,0,NULL,1)\n", esc(A), esc($0) }' >> "$d/f.rows"
+  done
+  batch "$STF(archive,path,size,mtime_epoch,deleted)" < "$d/f.rows" > "$d/f.body"
+  { echo "SET SESSION sql_mode=''; SET SESSION unique_checks=0; SET SESSION foreign_key_checks=0; SET autocommit=0;"; cat "$d/f.body"; echo "COMMIT;"; } > "$d/f.sql"
+  my "$d/f.sql" >/dev/null || { echo "files insert failed" >&2; exit 6; }
+fi
+echo "EXPORTED $# $(wc -l < "$d/f.rows" | tr -d ' ')"
+run prep "$PREP" || exit 7
+run apply "$APPLY" || { echo "apply failed; nothing was committed, rerun to redo" >&2; run drop "$DROP"; exit 8; }
+run drop "$DROP"
 echo "APPLIED"
 `;
 
-/** The mysql client of the catalogue database as a command string: reads SQL on stdin, --database selects it. The credentials file is only redirected into it, never read or printed. */
-export const mysqlClientCmd = (cfg: ArchiwareConfig): string => `docker exec -i ${shellQuote(cfg.catalogMysqlContainer)} sh -c ${shellQuote('exec "$(command -v mariadb || command -v mysql)" "$@"')} sql --defaults-extra-file=/dev/stdin --default-character-set=utf8mb4 < ${shellQuote(cfg.catalogDbCnf)}`;
+/** The mysql client of the catalogue database as a command string (eval'd with $SQLFILE set). The credentials file is only redirected into the client, never read or printed. */
+export const mysqlClientCmd = (cfg: ArchiwareConfig): string => {
+  const c = shellQuote(cfg.catalogMysqlContainer);
+  const tmp = "/tmp/macpack-$$.sql";
+  return `docker cp "$SQLFILE" ${c}:${tmp} >/dev/null && docker exec -i ${c} sh -c ${shellQuote('exec "$(command -v mariadb || command -v mysql)" "$@"')} sql --defaults-extra-file=/dev/stdin --default-character-set=utf8mb4 ${CATALOG_DB} -e "source ${tmp}" < ${shellQuote(cfg.catalogDbCnf)}; mrc=$?; docker exec ${c} rm -f ${tmp} >/dev/null 2>&1; [ "$mrc" -eq 0 ]`;
+};
+
 
 // ---------------------------------------------------------------------------
 // reading the source catalogue
@@ -221,29 +235,30 @@ async function planOne(cfg: ArchiwareConfig, s: MacPackSet): Promise<ImportPlan>
   return { set: s.name, outDir: s.outDir, sqlite, archivesTotal: archives.length, newArchives: fresh.map((a) => ({ archive: a.archive, kind: a.kind, unit: a.unit, packedAt: a.created, files: a.files, bytes: a.bytes })), existingArchives: archives.length - fresh.length, toSupersede, newFiles: fresh.reduce((x, a) => x + a.files, 0), newBytes: fresh.reduce((x, a) => x + a.bytes, 0) };
 }
 
+/** The argument list of IMPORT_SCRIPT for one set and the names of its new archives (also used by the tests). */
+export function importArgs(s: MacPackSet, mysqlc: string, sqlite: string, fresh: string[]): string[] {
+  const st = stageTables(s.name);
+  const drop = `DROP TABLE IF EXISTS ${st.files}; DROP TABLE IF EXISTS ${st.archives}; DROP TABLE IF EXISTS ${st.files}_d;`;
+  return [mysqlc, sqlite, s.outDir, stageDdl(st), prepareSql(st), applySql(st, s.name, s.source ?? `macpack:${s.name}`, s.outDir), drop, archivesRowsSql, filesRowsSql, st.files, st.archives, ...fresh];
+}
+
 async function importOne(cfg: ArchiwareConfig, s: MacPackSet, mysqlc: string, progress: Progress): Promise<{ set: string; importedArchives: number; importedFiles: number; importedBytes: number; skippedArchives: number; supersededNotNull: number }> {
   const sqlite = `${s.outDir}/catalog/mac-pack.sqlite`;
   const archives = await readArchives(cfg, sqlite);
   const setRow = await sql(cfg, `SELECT id FROM sets WHERE name=${q(s.name)}`);
-  // a set name of another kind (packed) must not be overwritten by a mac-pack import
+  // a set of another kind (packed from a directory) must not be overwritten by a mac-pack import
   if (setRow[0]) {
     const root = (await sql(cfg, `SELECT source_root FROM sets WHERE id=${setRow[0][0]}`))[0]?.[0] ?? "";
     if (!root.startsWith("macpack:") && root !== (s.source ?? `macpack:${s.name}`)) throw new P5Error(`set ${s.name} exists as a packed set (source ${root}); use another name or catalog_drop it first`);
   }
   const have = setRow[0] ? new Set((await sql(cfg, `SELECT name FROM tars WHERE set_id=${setRow[0][0]}`)).map((r) => r[0])) : new Set<string>();
   const fresh = archives.filter((a) => !have.has(a.archive));
-  const { files: stF, archives: stA } = stageT(s.name);
-  let importedFiles = 0;
-  if (fresh.length > 0) {
-    progress(`exporting ${fresh.length} archive(s) from ${sqlite}`);
-    const r = await runRemote(cfg, `bash -c ${shellQuote(EXPORT_SCRIPT)} macpack ${[mysqlc, "--", sqlite, s.outDir, CATALOG_DB, stF, stA, ...fresh.map((a) => a.archive)].map(shellQuote).join(" ")}`, { timeoutMs: 6 * 3600_000 });
-    if (r.rc !== 0) throw new P5Error(`export failed (exit ${r.rc}): ${r.stderr.split("\n").filter((x) => !/Using a password/.test(x)).slice(-2).join(" | ")}`);
-    const line = r.stdout.split("\n").find((l) => l.startsWith("EXPORTED"));
-    importedFiles = line ? Number(line.split(" ")[2] ?? 0) : 0;
-  }
-  progress(`applying ${fresh.length} archive(s), ${importedFiles} file row(s)`);
-  const ar = await runRemote(cfg, `bash -c ${shellQuote(APPLY_SCRIPT)} macpack ${[mysqlc, "--", CATALOG_DB, s.name, s.outDir, stF, stA].map(shellQuote).join(" ")}`, { timeoutMs: 6 * 3600_000 });
-  if (ar.rc !== 0 || !ar.stdout.includes("APPLIED")) throw new P5Error(`import apply failed (exit ${ar.rc}): ${ar.stderr.split("\n").filter((x) => !/Using a password/.test(x)).slice(-2).join(" | ")}`);
+  for (const a of archives) if (!ARCHIVE_RE.test(a.archive)) throw new P5Error(`unsupported characters in archive name ${JSON.stringify(a.archive)}`);
+  const args = importArgs(s, mysqlc, sqlite, fresh.map((a) => a.archive));
+  const r = await runScript(cfg, IMPORT_SCRIPT, args, { timeoutMs: 6 * 3600_000 });
+  if (r.rc !== 0 || !r.stdout.includes("APPLIED")) throw new P5Error(`import failed (exit ${r.rc}): ${r.stderr.split("\n").filter(Boolean).slice(-2).join(" | ")}`);
+  const line = r.stdout.split("\n").find((l) => l.startsWith("EXPORTED"));
+  const importedFiles = line ? Number(line.split(" ")[2] ?? 0) : 0;
   const sid = (await sql(cfg, `SELECT id FROM sets WHERE name=${q(s.name)}`))[0][0];
   const supersededNotNull = Number((await sql(cfg, `SELECT COUNT(*) FROM tars WHERE set_id=${sid} AND superseded IS NOT NULL`))[0][0] ?? 0);
   return { set: s.name, importedArchives: fresh.length, importedFiles, importedBytes: fresh.reduce((x, a) => x + a.bytes, 0), skippedArchives: archives.length - fresh.length, supersededNotNull };
