@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,22 +22,14 @@ async function startMysqld(db) {
   const dir = mkdtempSync("/tmp/awm-");
   const data = join(dir, "data");
   const socket = join(dir, "s.sock");
-  const fail = (msg) => { rmSync(dir, { recursive: true, force: true }); throw new Error(msg); };
-  if (join(dir, "data", "mysql.sock").length > 100) fail("socket path too long");
-  const init = spawnSync(MYSQLD, ["--no-defaults", "--initialize-insecure", `--datadir=${data}`, `--log-error=${join(dir, "init.log")}`], { encoding: "utf8" });
-  if (init.status !== 0) fail(`mysqld init failed (exit ${init.status}): ${init.stderr || (existsSync(join(dir, "init.log")) ? readFileSync(join(dir, "init.log"), "utf8").slice(-600) : "")}`);
-  const proc = spawn(MYSQLD, ["--no-defaults", `--datadir=${data}`, `--socket=${socket}`, "--skip-networking", `--pid-file=${join(dir, "p.pid")}`, `--log-error=${join(dir, "err.log")}`, "--innodb-buffer-pool-size=128M", "--innodb-flush-log-at-trx-commit=0", "--skip-log-bin"], { stdio: ["ignore", "ignore", "pipe"] });
-  let stderr = "";
-  let exited = null;
-  proc.stderr.on("data", (d) => (stderr += d));
-  proc.on("exit", (c) => (exited = c));
-  proc.on("error", (e) => (exited = String(e)));
+  const init = spawnSync(MYSQLD, ["--no-defaults", "--initialize-insecure", `--datadir=${data}`, `--log-error=${join(dir, "init.log")}`]);
+  if (init.status !== 0) throw new Error(`mysqld init failed: ${init.stderr}`);
+  const proc = spawn(MYSQLD, ["--no-defaults", `--datadir=${data}`, `--socket=${socket}`, "--skip-networking", `--pid-file=${join(dir, "p.pid")}`, `--log-error=${join(dir, "err.log")}`, "--innodb-buffer-pool-size=128M", "--innodb-flush-log-at-trx-commit=0", "--skip-log-bin"], { stdio: "ignore" });
   const cli = (args, input) => spawnSync(MYSQL, ["--no-defaults", "-S", socket, "-uroot", "--default-character-set=utf8mb4", ...args], { input, encoding: "utf8", maxBuffer: 1 << 28 });
   for (let i = 0; i < 120; i++) {
-    if (exited !== null) { const log = existsSync(join(dir, "err.log")) ? readFileSync(join(dir, "err.log"), "utf8").slice(-600) : ""; fail(`mysqld exited (${exited}): ${stderr.slice(-600)} ${log}`); }
     if (cli(["-e", "select 1"]).status === 0) break;
     await new Promise((r) => setTimeout(r, 500));
-    if (i === 119) { proc.kill("SIGKILL"); fail(`mysqld did not start within 60 s: ${stderr.slice(-600)}`); }
+    if (i === 119) throw new Error("mysqld did not start");
   }
   cli(["-e", `CREATE DATABASE ${db} CHARACTER SET utf8mb4`]);
   /** rows as objects (header line of mysql -B); `?` placeholders are quoted here */
@@ -72,23 +64,14 @@ async function startMysqld(db) {
 const U = (s) => Math.floor(Date.parse(`${s}Z`) / 1000);
 const D = (s) => `${s}:00`.replace("T", " ");
 
-test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipMsg }, async (t) => {
-  // environment problems (no tsc, no build, no server) skip; only the assertions below may fail
-  let out, ex, SCHEMA, srv;
-  try {
-    out = mkdtempSync(join(tmpdir(), "awx-js-"));
-    const tsc = spawnSync("npx", ["tsc", join(root, "web/src/explore.ts"), "--outDir", out, "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck"], { encoding: "utf8", cwd: root });
-    if (tsc.status !== 0) throw new Error(`cannot compile web/src/explore.ts: ${(tsc.stdout + tsc.stderr).slice(-400)}`);
-    ex = await import(pathToFileURL(join(out, "explore.js")).href);
-    ({ SCHEMA } = await import(pathToFileURL(join(root, "dist/catalog.js")).href));
-    srv = await startMysqld("archive_catalog");
-  } catch (e) {
-    if (out) rmSync(out, { recursive: true, force: true });
-    t.diagnostic(String(e && e.message ? e.message : e));
-    t.skip(`environment: ${String(e && e.message ? e.message : e).split("\n")[0].slice(0, 200)}`);
-    return;
-  }
+test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipMsg }, async () => {
+  const out = mkdtempSync(join(tmpdir(), "awx-js-"));
+  const tsc = spawnSync("npx", ["tsc", join(root, "web/src/explore.ts"), "--outDir", out, "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck"], { encoding: "utf8", cwd: root });
+  assert.equal(tsc.status, 0, tsc.stdout + tsc.stderr);
+  const ex = await import(pathToFileURL(join(out, "explore.js")).href);
+  const { SCHEMA } = await import(pathToFileURL(join(root, "dist/catalog.js")).href);
   const db = "archive_catalog";
+  const srv = await startMysqld(db);
   const { query } = srv;
   try {
     for (const s of SCHEMA) await query(s);
