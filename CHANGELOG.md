@@ -4,6 +4,11 @@
 
 **Important: single-path restores in 0.2.0 were wrong and are fixed.** In 0.2.0, `restore --at` / `restore --job` restored one path by selecting the whole backup volume (`RestoreSelection addfromvolume`), so a request for one file restored everything on the tape. This no longer happens. P5's CLI and REST cannot select one path of a backup version, so `restore --at` (and `restore_version` for a version on a tape in the library) now prints a full plan and the exact P5 GUI steps and starts no P5 job. Whole volumes are restored only by the explicit `restore_volume`. See `docs/restore.md`.
 
+### Explore view and mac-pack import
+- New web page `/explore` and config `views` (viewer config): one restore view that looks like the P5 restore browser (breadcrumb, Name / Modification Date / Size, backup-date dropdown) over several sources: P5 backup index clients and tar sets, each member with a `prefix` that maps its paths into the view's tree. As-of rule: P5 `btime <= at` and `dtime` not ended at `at`; tars `packed_at <= at` and not superseded at `at`, mac-pack deletions honoured, the newest version wins across members; search within the view; location marker per file (on disk / tape in library / tape offline: barcode). See `docs/web-viewer.md`.
+- New `catalog_import_macpack` (MCP + CLI, confirm-gated, `--all`) and config `macpackSets`: imports mac-pack SQLite catalogues (base/diff archives, superseded dates, deleted files) incrementally with a bulk path; see `docs/d2d2t.md`.
+- Schema: `tars.kind`, `tars.unit`, `tars.packed_at`, `tars.superseded`, `entries.dir_id`, `entries.deleted`, `dirs.parent_id`, indexes `ix_entries_dir`, `ix_tars_set_packed`, `ix_dirs_parent`, `ix_dirs_path`, `ix_p5_files_bt`. `catalog_init` (also run by `catalog_migrate` and `viewer_deploy`) adds them to an existing database and backfills the new columns; `index_sync` fills `dirs.parent_id`.
+
 ### Index
 - `find_file` (CLI, MCP, web viewer) matches the name exactly by default (hash index, no scan; was a substring `LIKE '%x%'`, 55 s on 54M rows). Globs: `prefix*` uses the name index, a leading wildcard (`*x*` for substring) is a full scan and the result says so.
 - `index_sync` runs the mariadb client with `--unbuffered`, so PROGRESS lines in the log carry their real time.
