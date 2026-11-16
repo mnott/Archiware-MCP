@@ -45,6 +45,7 @@
 - `web/` is a self-contained compose project: the page (`catalog`), its own MariaDB 11.4 (`catalog-db`, users `catalog` read/write and `catalog_ro` SELECT plus the cache table) and a nightly dump service (`catalog-dump`, last 14 kept). New `viewer_deploy` (also offered by `archiware setup`; keeps existing secrets, creates the database users idempotently, `--subpath` prints a reverse-proxy example), `viewer_status`, `catalog_migrate` (`--source-tls verify|skip-verify|off`, `--force`); config keys `viewerHost`, `viewerDir`. `viewer_deploy` copies `web/` without the local owner and group.
 - Web page: form login with a signed session cookie (`sessionSecret`), relative links for sub-path proxying, login form layout fixed.
 - Slow P5 lookups (volume label, barcode, location, "which tape holds this tar") are cached in the catalogue table `p5_cache` by `catalog_search` and the web page; `cacheTtlMinutes` (default 60, 0 = off); an expired entry is served, marked stale, when P5 is unreachable. The SQL client in the catalogue container is detected (`mariadb` or `mysql`).
+- Fix: the session cookie sets `Secure` only over HTTPS (direct TLS or `X-Forwarded-Proto: https`), so login sticks over plain http on a LAN too (was: dropped by the browser, back to the login page after every login).
 
 ### Documentation
 - README shortened; new `docs/` (configuration, CLI reference, operations, restore, D2D2T, index and search, web viewer); `web/README.md` points to `docs/web-viewer.md`.

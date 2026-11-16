@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { timingSafeEqual, scryptSync, createHmac, randomBytes, createHash } from "node:crypto";
 import { request as httpsRequest } from "node:https";
+import type { TLSSocket } from "node:tls";
 import { DatabaseSync } from "node:sqlite";
 import mysql from "mysql2/promise";
 import { backupPoints, listDir, searchView, MAX_ENTRIES, type Query, type View, type ViewFile } from "./explore.js";
@@ -683,6 +684,9 @@ async function explorePage(u: URL): Promise<string> {
 
 // ---------------------------------------------------------------- server
 
+/** The session cookie gets Secure only over HTTPS: direct TLS, or a proxy that says so in X-Forwarded-Proto. Over plain http (LAN) the browser would drop a Secure cookie and every login would land back on the login page. */
+const isHttps = (req: IncomingMessage): boolean => !!(req.socket as TLSSocket | undefined)?.encrypted || req.headers["x-forwarded-proto"] === "https";
+
 function send(res: ServerResponse, code: number, body: string, headers: Record<string, string> = {}) {
   res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", "referrer-policy": "no-referrer", ...headers });
   res.end(body);
@@ -697,7 +701,7 @@ createServer(async (req, res) => {
         const f = await readForm(req);
         const next = safeNext(f.get("next"));
         if (verifyLogin(f.get("username") ?? "", f.get("password") ?? "")) {
-          return send(res, 303, "", { location: next, "set-cookie": `${COOKIE}=${makeSession()}; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}` });
+          return send(res, 303, "", { location: next, "set-cookie": `${COOKIE}=${makeSession()}; HttpOnly;${isHttps(req) ? " Secure;" : ""} SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}` });
         }
         await new Promise((r) => setTimeout(r, 1000));
         return send(res, 401, loginPage(next, "Wrong user or password"));
@@ -705,7 +709,7 @@ createServer(async (req, res) => {
       if (req.method === "GET" || req.method === "HEAD") return send(res, 200, loginPage(safeNext(u.searchParams.get("next"))));
       return send(res, 405, page("Method", "<div class=card>Not allowed.</div>", false), { allow: "GET, HEAD, POST" });
     }
-    if (route === "/logout") return send(res, 303, "", { location: "login", "set-cookie": `${COOKIE}=; HttpOnly; Secure; SameSite=Lax; Max-Age=0` });
+    if (route === "/logout") return send(res, 303, "", { location: "login", "set-cookie": `${COOKIE}=; HttpOnly;${isHttps(req) ? " Secure;" : ""} SameSite=Lax; Max-Age=0` });
     if (!hasSession(req)) return send(res, 303, "", { location: `login?next=${encodeURIComponent(safeNext(u.pathname.slice(1) + u.search))}` });
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, page("Method", "<div class=card>Read-only.</div>"), { allow: "GET, HEAD" });
     if (route === "/") return send(res, 200, await searchPage(u));

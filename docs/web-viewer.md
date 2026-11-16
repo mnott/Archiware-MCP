@@ -179,8 +179,8 @@ The `p5` entry is the account the page uses for P5's REST volume list. A read-on
 
 - The page has a login form (user and password). There is one login.
 - The session is a signed cookie (`catalog_session`, HttpOnly, SameSite=Lax, 30 days). The signing key is `sessionSecret` in `secrets.json`. Without it a random key is made at every start and everyone is logged out on restart. `viewer_deploy` generates one.
-- The cookie is `Secure`. The login therefore only sticks over HTTPS, that is, through your reverse proxy. Over plain `http://<catalog-ip>:8080/` the form is shown but you stay logged out.
-- The login form sends the password in clear text. Put the page behind TLS before using it beyond a trusted LAN.
+- The cookie is `Secure` only when the request came over HTTPS (direct TLS, or a reverse proxy that sets `X-Forwarded-Proto: https`). Over plain `http://<catalog-ip>:8080/` the cookie is sent without `Secure`, so login works on a trusted LAN too.
+- HTTPS behind a proxy is still recommended: the login form sends the password in clear text, and over HTTPS it travels encrypted.
 
 ### Change the password
 
@@ -359,7 +359,7 @@ Then add `--yes`. Details:
 | `cannot create <dir>/secrets` or `cannot write ...` | The ssh user cannot write the install directory. Create it with the right owner first |
 | `git` complains about "dubious ownership" in the install directory | The directory was copied with another owner. `viewer_deploy` copies without the local owner and group, so files belong to the remote ssh user; if you copied by hand, `chown -R` to the user who runs git, or `git config --global --add safe.directory <dir>` |
 | `catalog_migrate`: ERROR 2026, "SSL", "TLS" | The source's certificate was rejected by the client, typical for an older MySQL with a self-signed certificate. Retry with `--source-tls skip-verify`, or `off` for an unencrypted source |
-| Login form appears again after login | The cookie is `Secure` and you use plain HTTP. Log in through the HTTPS reverse proxy |
+| Login form appears again after login | The browser dropped the session cookie. Over plain HTTP the cookie is sent without `Secure`; if it still does not stick, check that a proxy in front sets `X-Forwarded-Proto: https` only when the client really came over HTTPS |
 | Everyone is logged out after a restart | `sessionSecret` is missing from `secrets.json`. Add a long random string, or re-run `viewer_deploy --yes` |
 | Page shows "tape lookup failed" / "not on tape" for a hit | P5 REST is unreachable, the index mount is missing, or P5 never backed that path up. The rest of the page keeps working; with the cache an expired answer is shown marked stale |
 | Search finds only tars | `index_sync` has not been run; a note on the page says so. See [index-and-search.md](index-and-search.md) |
