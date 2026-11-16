@@ -9,23 +9,17 @@ import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-// a usable mysqld/mysql pair: PATH first, then the usual Homebrew locations; the binary must really print a server version
-const dirs = ["", "/opt/homebrew/opt/mysql/bin/", "/usr/local/opt/mysql/bin/", "/opt/homebrew/opt/mariadb/bin/"];
-const works = (cmd, re) => { const r = spawnSync(cmd, ["--version"], { encoding: "utf8" }); return r.status === 0 && re.test(r.stdout); };
-const MYSQLD = dirs.map((d) => d + "mysqld").find((c) => works(c, /Ver/));
-const MYSQL = dirs.map((d) => d + "mysql").find((c) => works(c, /Ver/));
-const have = Boolean(MYSQLD && MYSQL);
-const skipMsg = have ? false : "no usable mysqld/mysql found (PATH, /opt/homebrew/opt/mysql/bin); install MySQL to run this test";
+const have = spawnSync("mysqld", ["--version"]).status === 0 && spawnSync("mysql", ["--version"]).status === 0;
 
 async function startMysqld(db) {
   // short path: unix socket paths are limited to ~100 characters
-  const dir = mkdtempSync("/tmp/awm-");
+  const dir = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "awx-"));
   const data = join(dir, "data");
   const socket = join(dir, "s.sock");
-  const init = spawnSync(MYSQLD, ["--no-defaults", "--initialize-insecure", `--datadir=${data}`, `--log-error=${join(dir, "init.log")}`]);
+  const init = spawnSync("mysqld", ["--no-defaults", "--initialize-insecure", `--datadir=${data}`, `--log-error=${join(dir, "init.log")}`]);
   if (init.status !== 0) throw new Error(`mysqld init failed: ${init.stderr}`);
-  const proc = spawn(MYSQLD, ["--no-defaults", `--datadir=${data}`, `--socket=${socket}`, "--skip-networking", `--pid-file=${join(dir, "p.pid")}`, `--log-error=${join(dir, "err.log")}`, "--innodb-buffer-pool-size=128M", "--innodb-flush-log-at-trx-commit=0", "--skip-log-bin"], { stdio: "ignore" });
-  const cli = (args, input) => spawnSync(MYSQL, ["--no-defaults", "-S", socket, "-uroot", "--default-character-set=utf8mb4", ...args], { input, encoding: "utf8", maxBuffer: 1 << 28 });
+  const proc = spawn("mysqld", ["--no-defaults", `--datadir=${data}`, `--socket=${socket}`, "--skip-networking", `--pid-file=${join(dir, "p.pid")}`, `--log-error=${join(dir, "err.log")}`, "--innodb-buffer-pool-size=128M", "--innodb-flush-log-at-trx-commit=0", "--skip-log-bin"], { stdio: "ignore" });
+  const cli = (args, input) => spawnSync("mysql", ["--no-defaults", "-S", socket, "-uroot", "--default-character-set=utf8mb4", ...args], { input, encoding: "utf8", maxBuffer: 1 << 28 });
   for (let i = 0; i < 120; i++) {
     if (cli(["-e", "select 1"]).status === 0) break;
     await new Promise((r) => setTimeout(r, 500));
@@ -64,7 +58,7 @@ async function startMysqld(db) {
 const U = (s) => Math.floor(Date.parse(`${s}Z`) / 1000);
 const D = (s) => `${s}:00`.replace("T", " ");
 
-test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipMsg }, async () => {
+test("explore: as-of listing over a P5 client and a mac-pack set", { skip: !have }, async () => {
   const out = mkdtempSync(join(tmpdir(), "awx-js-"));
   const tsc = spawnSync("npx", ["tsc", join(root, "web/src/explore.ts"), "--outDir", out, "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck"], { encoding: "utf8", cwd: root });
   assert.equal(tsc.status, 0, tsc.stdout + tsc.stderr);
