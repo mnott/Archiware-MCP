@@ -110,7 +110,7 @@ Deletes the set's rows from the catalogue. The tars on disk and on tape are not 
 
 ## Import mac-pack catalogues
 
-[mac-pack](https://example.org/mac-pack) (a separate tool) packs a source folder into zstd tars per unit: a base archive per unit plus cumulative diffs against it, under `<OUT>/base/<unit>/` and `<OUT>/diff/<unit>/`. Its SQLite catalogue is `<OUT>/catalog/mac-pack.sqlite` (tables `files` and `archives`). `catalog_import_macpack` copies it into the viewer database so the web page can show those files next to P5's own backups ([web-viewer.md](web-viewer.md#explore-one-restore-view-over-p5-backups-and-tar-packs)).
+mac-pack (a separate tool) packs a source folder into zstd tars per unit: a base archive per unit plus cumulative diffs against it, under `<OUT>/base/<unit>/` and `<OUT>/diff/<unit>/`. Its SQLite catalogue is `<OUT>/catalog/mac-pack.sqlite` (tables `files` and `archives`). `catalog_import_macpack` copies it into the viewer database so the web page can show those files next to P5's own backups ([web-viewer.md](web-viewer.md#explore-one-restore-view-over-p5-backups-and-tar-packs)).
 
 ```
 archiware catalog_import_macpack --set data-mac --out /srv/macpack/out
@@ -123,7 +123,7 @@ Without `--yes` it reports what it would import (new archives, files, bytes) and
 - Incremental: archives already imported (set, name) are skipped, only their `superseded` date is refreshed. A run with nothing new imports 0 archives and 0 entries.
 - Supersession: mac-pack marks a replaced base `superseded`; the import also supersedes a diff when the unit's next archive appears (diffs are cumulative, only the newest counts), and a tar that mac-pack removed from its catalogue (rebase, cleanup) is superseded at the next base of its unit. The rows stay, so older dates remain browsable.
 - Deletions: mac-pack writes the paths deleted since the base next to each diff (`<archive>.deleted.txt.gz`). The import stores them as entries with `deleted = 1` in that diff's tar.
-- Bulk path: on the P5 host `sqlite3` exports the new archives' files as tab-separated text, `awk` turns it into multi-row `INSERT`s (5000 rows) into a staging table, and one transaction moves staging into `dirs`, `tars` and `entries`. No row-by-row client work; a catalogue with millions of rows takes minutes. A crash before the commit leaves nothing half imported; the next run redoes it.
+- Bulk path: on the P5 host `sqlite3` streams the new archives' files as already SQL-quoted row tuples (backslash, quote, tab and newline in paths are escaped inside sqlite), `awk` batches them into multi-row `INSERT`s (5000 rows) into a keyless staging table, and one transaction (DML only) moves staging into `dirs` (with every ancestor and `parent_id`), `tars` and `entries`. The deleted paths of new diffs come from their `.deleted.txt.gz` sidecars the same way. The host script takes its mysql client from the caller, so it runs against the catalogue container in production and against any mysqld in a test. No row-by-row client work; a catalogue with millions of rows takes minutes. A crash before the commit leaves nothing half imported; the next run redoes it.
 - Config: `macpackSets` (list of `{ "name", "outDir", "source" }`, see [configuration.md](configuration.md)); `--all` imports every configured set.
 
 Nightly import, after mac-pack's own nightly run (host `p5.example.org`, placeholder paths):

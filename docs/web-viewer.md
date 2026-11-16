@@ -296,7 +296,7 @@ A member's `prefix` is the directory of its own path tree that is the root of th
 
 `/explore?view=NAME&at=YYYY-MM-DD HH:MM&dir=sub/path&q=pattern`
 
-- Top bar: view dropdown; date dropdown with "latest" first, then the backup points of the view, newest first: the distinct P5 backup times (`btime`) of the view's clients and the distinct `tars.packed_at` of its sets (at most 300).
+- Top bar: view dropdown (a form: change the selection and press Go); date dropdown with "latest" first, then the backup points of the view, newest first, times in UTC: the distinct P5 backup times (`btime`) of the view's clients and the distinct `tars.packed_at` of its sets (at most 300 per member). A date typed into the URL as `YYYY-MM-DD HH:MM` means the end of that minute (`:59`); `YYYY-MM-DD HH:MM:SS` is exact.
 - Breadcrumb, then folders first, files after, each sorted by name; columns Name / Modification Date / Size; at most 2000 entries per folder.
 - Each file carries a location marker: "on disk" (tar of a set entry is on the pack root), "tape in library: BARCODE", "tape offline: BARCODE", or "no copy known". The tar of a set entry gets its tape location from the P5 index entry of the tar file itself, as `/hit` does (at most 30 tars looked up per page).
 - A set file links to `/hit` (detail and restore command), a P5 file to the search page for its full path (which prints the restore command). The page never restores.
