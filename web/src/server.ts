@@ -11,6 +11,7 @@ import { timingSafeEqual, scryptSync, createHmac, randomBytes, createHash } from
 import { request as httpsRequest } from "node:https";
 import { DatabaseSync } from "node:sqlite";
 import mysql from "mysql2/promise";
+import { backupPoints, listDir, searchView, MAX_ENTRIES, type Query, type View, type ViewFile } from "./explore.js";
 
 // ---------------------------------------------------------------- config
 
@@ -32,6 +33,8 @@ interface Config {
   cliName: string;
   /** minutes a cached P5 lookup stays fresh; 0 = no cache */
   cacheTtlMinutes: number;
+  /** logical views for /explore: members are P5 clients and/or catalogue sets, `prefix` maps a member's paths to the view's tree */
+  views?: View[];
 }
 interface Secrets {
   mysql: { user: string; password: string };
@@ -336,7 +339,7 @@ pre{background:#263238;color:#eceff1;padding:.7rem;border-radius:4px;overflow-x:
 
 function page(title: string, body: string, authed = true): string {
   const p5 = cfg.p5BaseUrl ? `<a href="${esc(cfg.p5BaseUrl)}" target="_blank" rel="noopener">P5 web UI</a>` : "";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}</style></head><body><header><b>Archive catalogue</b>${authed ? '<a href="./">Search</a><a href="sets">Sets</a>' : ""}<span class="sp"></span>${p5}${authed ? '<a href="logout">Log out</a>' : ""}</header><main>${body}</main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}</style></head><body><header><b>Archive catalogue</b>${authed ? `<a href="./">Search</a>${views.length ? '<a href="explore">Explore</a>' : ""}<a href="sets">Sets</a>` : ""}<span class="sp"></span>${p5}${authed ? '<a href="logout">Log out</a>' : ""}</header><main>${body}</main></body></html>`;
 }
 
 const tarTag = (d: boolean) => (d ? `<span class="tag ok">tar on disk</span>` : `<span class="tag warn">tar not on disk</span>`);
@@ -555,6 +558,129 @@ async function browsePage(u: URL): Promise<string> {
     .join("")}</table>${files.length === 500 ? `<p class="mut">First 500 files shown.</p>` : ""}</div>`);
 }
 
+
+// ---------------------------------------------------------------- /explore (logical views over P5 clients and mac-pack sets; logic in explore.ts)
+
+const views: View[] = (Array.isArray(cfg.views) ? cfg.views : []).filter((v) => v && typeof v.name === "string" && Array.isArray(v.members) && v.members.length > 0);
+const exploreQuery: Query = async (sqlText, params) => (await pool.query(sqlText, params))[0] as never[];
+
+/** `at` of the URL: "YYYY-MM-DD HH:MM[:SS]" (UTC, as the dropdown shows it); a minute without seconds means the end of that minute. null = latest. */
+function parseAt(v: string): number | null {
+  const s = v.trim().replace("T", " ");
+  if (!/^\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?$/.test(s)) return null;
+  const t = Date.parse(`${s.length === 16 ? `${s}:59` : s}Z`);
+  return Number.isNaN(t) ? null : Math.floor(t / 1000);
+}
+const stampS = (unix: number): string => new Date(unix * 1000).toISOString().replace("T", " ").slice(0, 19);
+
+interface Mark {
+  text: string;
+  cls: "ok" | "warn" | "bad";
+}
+
+/** Location markers of the files of one page: set entries by their tar (disk, else tape; at most 30 tars looked up), P5 rows by pid in addrs.db. */
+async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
+  const out = new Map<ViewFile, Mark>();
+  const tapeMark = (vs: TapeVersion[]["length"] extends never ? never : { barcode: string; label: string; where: string }[]): Mark => {
+    if (vs.length === 0) return { text: "no copy known", cls: "warn" };
+    const inLib = vs.some((x) => /slot|drive/.test(x.where) && !/not in/.test(x.where));
+    const codes = [...new Set(vs.map((x) => x.barcode || x.label))].join(", ");
+    return inLib ? { text: `tape in library: ${codes}`, cls: "ok" } : { text: `tape offline: ${codes}`, cls: "bad" };
+  };
+  const tars = new Map<string, Mark>();
+  let looked = 0;
+  for (const f of files) {
+    if (f.source.kind !== "set") continue;
+    const tp = f.source.tarPath;
+    if (!tars.has(tp)) {
+      if (onDisk(tp)) tars.set(tp, { text: "on disk", cls: "ok" });
+      else if (looked++ < 30) tars.set(tp, tapeMark((await tapeVersions(tp)).versions.flatMap((v) => v.volumes)));
+      else tars.set(tp, { text: "tape ?", cls: "warn" });
+    }
+    out.set(f, tars.get(tp)!);
+  }
+  const byClient = new Map<string, ViewFile[]>();
+  for (const f of files) if (f.source.kind === "p5") byClient.set(f.source.client, [...(byClient.get(f.source.client) ?? []), f]);
+  if (byClient.size === 0) return out;
+  let vols: Map<string, Vol> | null = null;
+  try {
+    vols = (await volumes()).vols;
+  } catch {
+    vols = null;
+  }
+  for (const [client, fs] of byClient) {
+    const pids = [...new Set(fs.map((f) => (f.source as { pid: number }).pid))].sort((a, b) => a - b);
+    const addrDb = `${cfg.indexDir}/bsx_${client}/addrs.db`;
+    let volsOf: Record<string, string[]> = {};
+    if (existsSync(addrDb)) {
+      try {
+        volsOf = (await getOrFetch<Record<string, string[]>>(`web:p5pids:${createHash("sha1").update(`${client}|${pids.join(",")}`).digest("hex")}`, async () => {
+          const a = new DatabaseSync(`file:${addrDb}?immutable=1`, { readOnly: true });
+          try {
+            const r: Record<string, string[]> = {};
+            const st = a.prepare("select distinct volid from addresses where id=? and etime=2147483647");
+            for (const pid of pids) r[String(pid)] = (st.all(pid) as { volid: number | string }[]).map((x) => String(x.volid));
+            return r;
+          } finally {
+            a.close();
+          }
+        })).value;
+      } catch {
+        volsOf = {};
+      }
+    }
+    for (const f of fs) {
+      const ids = volsOf[String((f.source as { pid: number }).pid)] ?? [];
+      out.set(f, tapeMark(ids.map((id) => ({ barcode: vols?.get(id)?.barcode ?? "", label: vols?.get(id)?.label ?? `volume ${id}`, where: vols?.get(id) ? whereText(vols.get(id)) : "not in library" }))));
+    }
+  }
+  return out;
+}
+
+const fileHref = (f: ViewFile): string => (f.source.kind === "set" ? hitUrl(f.source.set, f.source.path) : `./?q=${encodeURIComponent(f.source.path)}`);
+
+async function explorePage(u: URL): Promise<string> {
+  if (views.length === 0) return page("Explore", `<div class="card">No views configured (key <code>views</code> in config.json).</div>`);
+  const view = views.find((v) => v.name === u.searchParams.get("view")) ?? views[0];
+  const atRaw = (u.searchParams.get("at") ?? "").trim();
+  const at = parseAt(atRaw);
+  const dir = (u.searchParams.get("dir") ?? "").replace(/^\/+|\/+$/g, "").replace(/\/{2,}/g, "/");
+  const q = (u.searchParams.get("q") ?? "").trim();
+  const atQ = at === null ? "" : `&at=${encodeURIComponent(atRaw)}`;
+  const link = (d: string) => `explore?view=${encodeURIComponent(view.name)}${atQ}${d ? `&dir=${encodeURIComponent(d)}` : ""}`;
+  const points = await backupPoints(exploreQuery, view);
+  const opts = ["<option value=\"\">latest</option>"];
+  let matched = at === null;
+  for (const p of points) {
+    const v = stampS(p);
+    const sel = !matched && at !== null && p <= at && v.slice(0, 16) === atRaw.slice(0, 16);
+    if (sel) matched = true;
+    opts.push(`<option value="${esc(v)}"${sel ? " selected" : ""}>${esc(v.slice(0, 16))}</option>`);
+  }
+  if (!matched) opts.splice(1, 0, `<option value="${esc(atRaw)}" selected>${esc(atRaw)}</option>`);
+  const bar = `<form class="s" method="get" action="explore"><select name="view">${views.map((v) => `<option${v.name === view.name ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select><select name="at">${opts.join("")}</select><input type="hidden" name="dir" value="${esc(dir)}"><input type="text" name="q" value="${esc(q)}" placeholder="search in this view (name or glob)"><button>Go</button></form>`;
+  const crumbs = [`<a href="${link("")}">${esc(view.name)}</a>`];
+  let acc = "";
+  for (const part of dir ? dir.split("/") : []) {
+    acc = acc ? `${acc}/${part}` : part;
+    crumbs.push(`<a href="${link(acc)}">${esc(part)}</a>`);
+  }
+  const mark = (m: Mark | undefined) => (m ? `<span class="tag ${m.cls}">${esc(m.text)}</span>` : "");
+  const fileRow = (f: ViewFile, m: Map<ViewFile, Mark>, label: string) => `<tr><td class="path"><a href="${esc(fileHref(f))}">${esc(label)}</a></td><td class="h">${esc(f.mtime ? stampS(f.mtime) : "")}</td><td class="n">${human(f.size)}</td><td class="h mut">${esc(stampS(f.backupTime).slice(0, 16))}</td><td>${mark(m.get(f))}</td></tr>`;
+  const head = `<tr><th>Name</th><th class="h">Modification Date</th><th class="n">Size</th><th class="h">Backup</th><th>Location</th></tr>`;
+  const asOf = at === null ? "latest" : stampS(at);
+  if (q) {
+    const r = await searchView(exploreQuery, view, at, q);
+    const marks = await fileMarks(r.files);
+    return page("Explore", `<div class="card">${bar}</div><div class="card"><h2>${r.files.length}${r.truncated ? "+" : ""} result(s) for <code>${esc(q)}</code> in ${esc(view.name)} <span class="mut">(as of ${esc(asOf)})</span></h2>${r.files.length ? `<table>${head}${r.files.map((f) => fileRow(f, marks, f.path)).join("")}</table>` : `<p class="mut">Nothing found.</p>`}${r.truncated ? `<p class="mut">Only the first results are shown; narrow the pattern.</p>` : ""}<p><a href="${link(dir)}">Back to the folder</a></p></div>`);
+  }
+  const l = await listDir(exploreQuery, view, at, dir);
+  const marks = await fileMarks(l.files);
+  const up = dir ? `<tr><td colspan="5"><a href="${link(dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "")}">..</a></td></tr>` : "";
+  const rows = l.folders.map((f) => `<tr><td class="path"><a href="${link(dir ? `${dir}/${f.name}` : f.name)}">${esc(f.name)}/</a></td><td class="h"></td><td class="n"></td><td class="h"></td><td></td></tr>`).join("") + l.files.map((f) => fileRow(f, marks, f.name)).join("");
+  return page("Explore", `<div class="card">${bar}</div><div class="card"><h1>${crumbs.join(" / ")}</h1><p class="mut">As of ${esc(asOf)}.${l.truncated ? ` More than ${MAX_ENTRIES} entries: the listing is cut.` : ""}</p><table>${head}${up}${rows}</table>${l.folders.length + l.files.length === 0 ? `<p class="mut">Empty at this point in time.</p>` : ""}</div>`);
+}
+
 // ---------------------------------------------------------------- server
 
 function send(res: ServerResponse, code: number, body: string, headers: Record<string, string> = {}) {
@@ -583,6 +709,7 @@ createServer(async (req, res) => {
     if (!hasSession(req)) return send(res, 303, "", { location: `login?next=${encodeURIComponent(safeNext(u.pathname.slice(1) + u.search))}` });
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, page("Method", "<div class=card>Read-only.</div>"), { allow: "GET, HEAD" });
     if (route === "/") return send(res, 200, await searchPage(u));
+    if (route === "/explore") return send(res, 200, await explorePage(u));
     if (route === "/hit") return send(res, 200, await hitPage(u));
     if (route === "/sets") return send(res, 200, await setsPage());
     if (route === "/set" || route === "/browse") return send(res, 200, await browsePage(u));

@@ -13,5 +13,14 @@
   "packRootP5": "/mnt/archive/pack",
   "mailSlots": [],
   "cliName": "archiware",
-  "cacheTtlMinutes": 60
+  "cacheTtlMinutes": 60,
+  "views": [
+    {
+      "name": "documents",
+      "members": [
+        { "source": "p5", "client": "fileserver", "prefix": "/Volumes" },
+        { "source": "set", "set": "data-mac", "prefix": "" }
+      ]
+    }
+  ]
 }
