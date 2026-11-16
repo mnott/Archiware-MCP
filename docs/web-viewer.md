@@ -327,6 +327,8 @@ The folder listing never scans a source table. Both file tables point to a direc
 | backup points | `p5_files.ix_p5_files_bt (client, btime)` (loose index scan), `tars.ix_tars_set_packed (set_id, packed_at)` |
 | name search | `names.uq_names_h` / `ix_names_name`, as in `find_file`; set side `entries.ix_entries_basename` |
 
+Measured with `scripts/bench-folder.mjs` (5M generated entries in one set, a 2.5M-file folder, 2000 further folders; private MySQL 8 on a laptop, time includes the `mysql` client spawn): listing a 1250-file folder 113 ms, the folder holding 2000 subfolders 195 ms, the 2.5M-file folder (cut at 2000 entries) 219 ms. Run it with `PATH=<mysql bin>:$PATH node scripts/bench-folder.mjs 5000000`.
+
 `catalog_init` adds missing columns and indexes to an older database (and backfills `dirs.parent_id` and `entries.dir_id`); on a database with a large `p5_files` the two new indexes take a while to build. `index_sync` sets `parent_id` for P5 directories.
 
 ## Move an existing catalogue database into the viewer
