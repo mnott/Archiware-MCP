@@ -18,7 +18,7 @@ import { launch, nsdchat, P5Error, shellQuote } from "./transport.js";
 import { getOrFetch, SCHEMA_P5_CACHE, type CacheStore } from "./cache.js";
 import { restoreOptions, restoreVersion } from "./libops.js";
 import { beginGuard, destOf, finishGuard } from "./restoreguard.js";
-import { parentPathSql, pathHashSql, SCHEMA_INDEX, SCHEMA_MIGRATIONS } from "./indexschema.js";
+import { SCHEMA_INDEX } from "./indexschema.js";
 
 export type Progress = (msg: string) => void;
 const noProgress: Progress = () => undefined;
@@ -122,12 +122,7 @@ export const SCHEMA: string[] = [
   files BIGINT UNSIGNED NOT NULL,
   sha256 CHAR(64) NULL,
   created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  kind VARCHAR(8) NULL,
-  unit VARCHAR(190) NULL,
-  packed_at DATETIME NULL,
-  superseded DATETIME NULL,
   UNIQUE KEY uq_tars_set_name (set_id, name),
-  KEY ix_tars_set_packed (set_id, packed_at),
   CONSTRAINT fk_tars_set FOREIGN KEY (set_id) REFERENCES sets (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   SCHEMA_P5_CACHE,
@@ -139,10 +134,7 @@ export const SCHEMA: string[] = [
   basename VARCHAR(255) NOT NULL,
   size BIGINT UNSIGNED NOT NULL,
   mtime DATETIME NULL,
-  dir_id BIGINT UNSIGNED NULL,
-  deleted TINYINT NOT NULL DEFAULT 0,
   KEY ix_entries_set_path (set_id, path(300)),
-  KEY ix_entries_dir (set_id, dir_id, basename(100)),
   KEY ix_entries_basename (basename),
   KEY ix_entries_tar (tar_id),
   CONSTRAINT fk_entries_tar FOREIGN KEY (tar_id) REFERENCES tars (id) ON DELETE CASCADE
@@ -150,56 +142,13 @@ export const SCHEMA: string[] = [
   ...SCHEMA_INDEX,
 ];
 
-/** Add the columns/indexes of SCHEMA_MIGRATIONS that an older database lacks; returns what was added. */
-export async function applySchemaMigrations(cfg: ArchiwareConfig): Promise<string[]> {
-  const have = new Set((await sql(cfg, `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema='${CATALOG_DB}' UNION SELECT table_name, index_name FROM information_schema.statistics WHERE table_schema='${CATALOG_DB}'`)).map((r) => `${r[0]}.${r[1]}`));
-  const added: string[] = [];
-  for (const m of SCHEMA_MIGRATIONS) {
-    if (have.has(`${m.table}.${m.name}`)) continue;
-    await sql(cfg, `ALTER TABLE ${m.table} ${m.ddl}`, 6 * 3600_000);
-    added.push(`${m.table}.${m.name}`);
-  }
-  return added;
-}
-
-/**
- * Fill dirs.parent_id (all directories, one UPDATE joining on the parent's hash) and entries.dir_id (rows written before the
- * column existed: directory = path without its last component; missing directories and their ancestors are created).
- * Idempotent: only rows with NULL are touched. Entries are done in id ranges of 200000.
- */
-export async function backfillDirs(cfg: ArchiwareConfig): Promise<{ entries: number; dirs: number }> {
-  const T = 6 * 3600_000;
-  const edir = "IF(LOCATE('/', e.path)>0, LEFT(e.path, CHAR_LENGTH(e.path)-CHAR_LENGTH(e.basename)-1), '')";
-  const range = (await sql(cfg, "SELECT COALESCE(MIN(id),0), COALESCE(MAX(id),0) FROM entries WHERE dir_id IS NULL"))[0] ?? ["0", "0"];
-  let entries = 0;
-  for (let lo = Number(range[0]); lo <= Number(range[1]) && Number(range[1]) > 0; lo += 200_000) {
-    const hi = lo + 199_999;
-    await sql(cfg, `INSERT IGNORE INTO dirs(path,h) SELECT DISTINCT ${edir}, ${pathHashSql(edir)} FROM entries e WHERE e.dir_id IS NULL AND e.id BETWEEN ${lo} AND ${hi}`, T);
-    await sql(cfg, `UPDATE entries e JOIN dirs d ON d.h=${pathHashSql(edir)} SET e.dir_id=d.id WHERE e.dir_id IS NULL AND e.id BETWEEN ${lo} AND ${hi}`, T);
-    entries += 200_000;
-  }
-  // ancestors of directories that have no parent row yet, one level per pass
-  let dirs = 0;
-  for (let pass = 0; pass < 64; pass++) {
-    await sql(cfg, `INSERT IGNORE INTO dirs(path,h) SELECT DISTINCT ${parentPathSql("c.path")}, ${pathHashSql(parentPathSql("c.path"))} FROM dirs c WHERE c.parent_id IS NULL AND c.path NOT IN ('','/')`, T);
-    await sql(cfg, `UPDATE dirs c JOIN dirs p ON p.h=${pathHashSql(parentPathSql("c.path"))} SET c.parent_id=p.id WHERE c.parent_id IS NULL AND c.path NOT IN ('','/')`, T);
-    const left = Number((await sql(cfg, "SELECT COUNT(*) FROM dirs WHERE parent_id IS NULL AND path NOT IN ('','/')"))[0]?.[0] ?? 0);
-    dirs = left;
-    if (left === 0) break;
-  }
-  return { entries, dirs };
-}
-
 /** Create the schema idempotently; returns the tables with column lists. */
 export async function catalogInit(cfg: ArchiwareConfig) {
   for (const s of SCHEMA) await sql(cfg, s);
-  const migrated = await applySchemaMigrations(cfg);
-  const backfill = migrated.length ? await backfillDirs(cfg) : null;
   const cols = await sql(cfg, `SELECT table_name, GROUP_CONCAT(column_name ORDER BY ordinal_position SEPARATOR ', ') FROM information_schema.columns WHERE table_schema='${CATALOG_DB}' GROUP BY table_name ORDER BY table_name`);
   const idx = await sql(cfg, `SELECT table_name, index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ',') FROM information_schema.statistics WHERE table_schema='${CATALOG_DB}' GROUP BY table_name, index_name ORDER BY table_name, index_name`);
   return {
     database: CATALOG_DB,
-    ...(migrated.length ? { migrated, backfill } : {}),
     tables: cols.map(([name, columns]) => ({ name, columns, indexes: idx.filter((i) => i[0] === name).map((i) => `${i[1]}(${i[2]})`) })),
     note: "Idempotent: existing tables are left alone. No FULLTEXT index: substring search uses LIKE on the (set_id, path) / basename indexes.",
   };

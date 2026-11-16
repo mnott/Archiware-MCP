@@ -473,7 +473,6 @@ export async function catalogMigrate(cfg: ArchiwareConfig, o: MigrateOptions) {
     if (have > 0 && !o.force) throw new P5Error(`the target catalogue already holds rows (${JSON.stringify(before)}); nothing was changed. Use --force to replace sets, tars and entries with the source's copy`);
     const copy = await runRemote(h, dx(["bash", "-c", 'set -o pipefail; mariadb-dump --defaults-extra-file=/tmp/src.cnf -h "$0" -P "$1" $2 --single-transaction --skip-lock-tables --ignore-table=archive_catalog.p5_cache archive_catalog | mariadb --defaults-extra-file=/tmp/dst.cnf archive_catalog', srcHost, srcPort, tlsArgs.join(" ")]), { timeoutMs: 6 * 3600_000 });
     if (copy.rc !== 0) throw new P5Error(`dump/load failed: ${copy.stderr.split("\n").slice(0, 3).join(" | ")}${tlsHint(copy.stderr)}`);
-    await catalogInit(viewerSqlCfg(cfg, host, dir)); // the dump recreated the old table layouts: add the newer columns and indexes again
     const after = await count("dst");
     const match = ["sets", "tars", "entries"].every((k) => source[k] === after[k]);
     return { confirmationRequired: false as const, migrated: true, source, targetBefore: before, targetAfter: after, match, note: match ? "row counts match" : "ROW COUNTS DIFFER: the source changed during the copy, or the load was incomplete; rerun with --force after pausing writers" };

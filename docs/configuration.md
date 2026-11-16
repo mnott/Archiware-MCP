@@ -106,7 +106,6 @@ Used by `pack`, `catalog_*`, `index_sync`, `find_file`, `restore_version`. See [
 | `packRoot` | `/srv/archive/pack` | Host directory under which `pack` writes its tar sets (`<packRoot>/<set>/`) |
 | `packRootP5` | empty | The same directory as P5 sees it (docker mount point). Empty = same as `packRoot`. Used to look tars up in P5's backup index |
 | `packMBps` | `150` | Assumed tar write throughput for the `pack` time estimate |
-| `macpackSets` | `[]` | mac-pack instances imported by `catalog_import_macpack --all`: `{ "name": "<set>", "outDir": "/srv/macpack/out", "source": "data-mac" }` (`outDir` = the mac-pack OUT directory on the P5 host, absolute; `source` optional, default `macpack:<name>`). Trailing slashes are trimmed; malformed entries are ignored |
 | `cacheTtlMinutes` | `60` | Minutes a cached slow P5 lookup stays fresh in the table `p5_cache`; an expired entry is still served, marked stale, when P5 is unreachable. `0` = no cache |
 
 ## Restore keys

@@ -27,16 +27,6 @@ export interface DriveConfig {
 export type Mode = "docker" | "ssh" | "local";
 export const MODES: Mode[] = ["docker", "ssh", "local"];
 
-/** One mac-pack instance whose SQLite catalogue `catalog_import_macpack` imports. */
-export interface MacPackSet {
-  /** Catalogue set name (letters, digits, . _ -). */
-  name: string;
-  /** mac-pack OUT directory on the P5 host (absolute; holds catalog/mac-pack.sqlite and the archives). Trailing slashes are trimmed. */
-  outDir: string;
-  /** Source label stored in sets.source_root (default `macpack:<name>`). */
-  source?: string;
-}
-
 export interface ArchiwareConfig {
   /** Where Archiware P5 runs. */
   mode: Mode;
@@ -110,8 +100,6 @@ export interface ArchiwareConfig {
   syncRoots: string[];
   /** Assumed tar write throughput in MB/s for the pack time estimate. Default 150. */
   packMBps: number;
-  /** mac-pack instances imported by `catalog_import_macpack --all` (name, outDir on the P5 host, optional source label). Malformed entries are ignored. Default []. */
-  macpackSets: MacPackSet[];
   /** Minutes a cached slow P5 lookup (volume label/barcode/location, "which tape holds this tar") stays fresh in the catalogue table p5_cache; an expired entry is still served, marked stale, when P5 is unreachable. 0 = no cache. Default 60. */
   cacheTtlMinutes: number;
   /** Docker host of the catalogue viewer (ssh target; "" = the P5 host). Written by viewer_deploy. */
@@ -161,7 +149,6 @@ export const DEFAULT_CONFIG: ArchiwareConfig = {
   restoreRoot: "",
   syncRoots: [],
   packMBps: 150,
-  macpackSets: [],
   cacheTtlMinutes: 60,
   viewerHost: "",
   viewerDir: "",
@@ -230,19 +217,6 @@ export function buildConfig(file: Partial<ArchiwareConfig>): ArchiwareConfig {
     restoreRoot: trimSlash(file.restoreRoot || `${trimSlash(file.packRoot ?? DEFAULT_CONFIG.packRoot)}/restore`),
     syncRoots: Array.isArray(file.syncRoots) ? file.syncRoots.map((p) => trimSlash(String(p))).filter(Boolean) : DEFAULT_CONFIG.syncRoots,
     packMBps: file.packMBps ?? DEFAULT_CONFIG.packMBps,
-    macpackSets: Array.isArray(file.macpackSets)
-      ? (file.macpackSets as unknown[])
-          .map((e): MacPackSet | null => {
-            if (!e || typeof e !== "object") return null;
-            const o = e as Record<string, unknown>;
-            if (typeof o.name !== "string" || !/^[A-Za-z0-9._-]+$/.test(o.name)) return null;
-            if (typeof o.outDir !== "string" || !o.outDir.startsWith("/")) return null;
-            const s: MacPackSet = { name: o.name, outDir: trimSlash(o.outDir) };
-            if (typeof o.source === "string" && o.source) s.source = o.source;
-            return s;
-          })
-          .filter((s): s is MacPackSet => s !== null)
-      : DEFAULT_CONFIG.macpackSets,
     cacheTtlMinutes: file.cacheTtlMinutes ?? DEFAULT_CONFIG.cacheTtlMinutes,
     viewerHost: file.viewerHost ?? DEFAULT_CONFIG.viewerHost,
     viewerDir: trimSlash(file.viewerDir ?? DEFAULT_CONFIG.viewerDir),

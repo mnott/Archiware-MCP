@@ -19,7 +19,7 @@
 import type { ArchiwareConfig } from "./config.js";
 import { backupIndexDb, configDir } from "./p5db.js";
 import { CATALOG_DB, q, runRemote, runScript, sql } from "./catalog.js";
-import { parentPathSql, pathHashSql, SCHEMA_INDEX } from "./indexschema.js";
+import { SCHEMA_INDEX } from "./indexschema.js";
 import { P5Error, shellQuote } from "./transport.js";
 
 export const CLIENT_RE = /^[A-Za-z0-9_.-]+$/;
@@ -49,7 +49,7 @@ export function resetSql(client: string): string[] {
     `DELETE FROM p5_files WHERE client=${c}`,
     `DELETE FROM p5_dirs WHERE client=${c}`,
     `DELETE FROM index_state WHERE source='p5' AND client=${c}`,
-    "DELETE d FROM dirs d LEFT JOIN p5_dirs p ON p.dir_id=d.id LEFT JOIN p5_files f ON f.dir_id=d.id LEFT JOIN entries e ON e.dir_id=d.id LEFT JOIN dirs ch ON ch.parent_id=d.id WHERE p.dir_id IS NULL AND f.dir_id IS NULL AND e.dir_id IS NULL AND ch.id IS NULL",
+    "DELETE d FROM dirs d LEFT JOIN p5_dirs p ON p.dir_id=d.id LEFT JOIN p5_files f ON f.dir_id=d.id WHERE p.dir_id IS NULL AND f.dir_id IS NULL",
   ];
 }
 
@@ -144,13 +144,12 @@ echo "START client=$CL last_id=$LASTID last_btime=$LASTBT" | tag
 echo "PHASE dirs" | tag
 snap_open || { echo "FAIL dirs (snapshot: read inconsistent or no space, see SNAPSHOT line; retry-able, source untouched)" | tag; exit 1; }
 DIRS_MERGE="UPDATE st SET h=UNHEX(LEFT(SHA2(p,256),32)); INSERT IGNORE INTO dirs(path,h) SELECT CONVERT(p USING utf8mb4), h FROM st GROUP BY h; INSERT INTO p5_dirs(client,eid,dir_id) SELECT \"$CL\", s.eid, d.id FROM st s JOIN dirs d ON d.h=s.h ON DUPLICATE KEY UPDATE dir_id=VALUES(dir_id);"
-DIRS_TAIL="UPDATE dirs c JOIN dirs p ON p.h=${pathHashSql(parentPathSql("c.path"))} SET c.parent_id=p.id WHERE c.parent_id IS NULL AND c.path NOT IN ('','/');"
 {
   echo "SET SESSION sql_mode='';"
   echo "CREATE TEMPORARY TABLE st (eid BIGINT UNSIGNED NOT NULL, p VARBINARY(8192) NOT NULL, h BINARY(16) NULL) ENGINE=InnoDB;"
   echo "INSERT IGNORE INTO dirs(path,h) VALUES ('/', UNHEX(LEFT(SHA2('/',256),32))); INSERT IGNORE INTO p5_dirs(client,eid,dir_id) SELECT \"$CL\", 1, id FROM dirs WHERE h=UNHEX(LEFT(SHA2('/',256),32));"
   sq "$DIRSQL" |
-    awk -v MODE=dirs -v FLUSH="$FLUSH" -v INFO="$INFO.dirs" -v HEAD="INSERT INTO st(eid,p) VALUES " -v MERGE="$DIRS_MERGE" -v TAIL="$DIRS_TAIL"  "$AWK"
+    awk -v MODE=dirs -v FLUSH="$FLUSH" -v INFO="$INFO.dirs" -v HEAD="INSERT INTO st(eid,p) VALUES " -v MERGE="$DIRS_MERGE" -v TAIL=""  "$AWK"
 } | mysqlpipe | tag || { echo "FAIL dirs (query failed on a snapshot that passed quick_check: not a torn read; real corruption or a database-side error)" | tag; exit 1; }
 snap_clean
 
