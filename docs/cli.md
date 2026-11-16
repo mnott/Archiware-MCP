@@ -77,6 +77,7 @@ Commands:
   index_status   index_sync state per client (last id/btime, rows), table sizes, detached runs with rows/s
   find_file <name|glob> [--client C] [--since YYYY-MM-DD] [--under /path] [--limit N]   every backed-up version of every matching file, each with all places to fetch it from, cheapest first
   restore_version <path> <versionKey> [--to original|<dir>] [--on-conflict refuse|rename|overwrite] [--force-sync] [--from <location id>] [--client C]   restore one version from its cheapest place; no --yes = preview with planId, then --yes --plan <id>
+  catalog_import_macpack --set NAME [--out <mac-pack OUT dir on the host>] [--source LABEL] | --all [--yes]   import a mac-pack SQLite catalogue (base/diff tars, deleted sidecars, supersession) incrementally via a bulk host path; without --yes only what it would import
   catalog_search <pattern> [--set NAME] [--limit N]   find files (glob or substring) with tar, on-disk and tape location
   catalog_restore <path> --set NAME [--to original|<dir>] [--on-conflict ...]   extract one file from its tar (preview, then --yes --plan <id>)
   catalog_drop --set NAME                         delete a set's catalogue rows, not its tars (needs --yes)

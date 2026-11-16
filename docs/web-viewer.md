@@ -12,7 +12,9 @@ A small read-only web page next to the P5 web UI:
 - For every hit the exact CLI command to restore it, with the default destination. The page never restores anything itself; restores stay confirm-gated in the CLI / MCP (see [restore.md](restore.md)).
 - A link to the P5 web UI (config key `p5BaseUrl`).
 
-Pages: `/` search, `/hit` detail, `/sets`, `/browse?set=NAME[&dir=sub/folder]`, `/login`, `/logout`.
+- One restore view over several sources (`/explore`): P5 backups and mac-pack tar packs merged into one folder tree with a backup-date dropdown ([below](#explore-one-restore-view-over-p5-backups-and-tar-packs)).
+
+Pages: `/` search, `/hit` detail, `/sets`, `/browse?set=NAME[&dir=sub/folder]`, `/explore?view=NAME[&at=YYYY-MM-DD HH:MM][&dir=sub/folder][&q=pattern]`, `/login`, `/logout`.
 
 ## Requirements
 
@@ -153,6 +155,7 @@ Written by `viewer_deploy` for the keys it owns. Keys you add yourself are kept 
 | `mailSlots` | `[]` | Slot numbers that are mail slots (decides "mail slot" vs "library slot") |
 | `cliName` | `archiware` | Command name shown in the copyable restore commands |
 | `cacheTtlMinutes` | `60` | Lifetime of cached P5 lookups; `0` = off |
+| `views` | `[]` | Logical views for `/explore`, see below |
 
 Change a value, then `docker compose restart catalog` in the install directory.
 
@@ -265,6 +268,68 @@ docker compose down
 ```
 
 This removes the containers and keeps everything on the host. Delete the install directory (it contains the database files, secrets and dumps) only when you no longer need the catalogue: keep a dump first. Then remove `viewerHost` and `viewerDir` from the MCP config, and point `catalogMysqlContainer` / `catalogDbCnf` at another catalogue database; they still name the removed viewer database until you do.
+
+## Explore: one restore view over P5 backups and tar packs
+
+`/explore` looks like the P5 restore browser (breadcrumb, folder list with Name / Modification Date / Size, a backup-date dropdown at the top) but merges two sources, so nobody has to know whether a file went to tape directly or inside a D2D2T tar pack:
+
+- the P5 backup index, copied into the viewer database by `index_sync` (tables `p5_files`, `p5_dirs`, `names`, `dirs`);
+- tar packs, from `pack` or from the mac-pack tool (`catalog_import_macpack`, [d2d2t.md](d2d2t.md#import-mac-pack-catalogues)): tables `sets`, `tars`, `entries`.
+
+### Views (`views` in `config/config.json`)
+
+```json
+"views": [
+  {
+    "name": "documents",
+    "members": [
+      { "source": "p5",  "client": "client1",  "prefix": "/Volumes" },
+      { "source": "set", "set": "data-mac",    "prefix": "" }
+    ]
+  }
+]
+```
+
+A member's `prefix` is the directory of its own path tree that is the root of the view; it is removed to get the view path. Above, the P5 path `/Volumes/Data/Reports/q1.xlsx` and the set path `Data/Reports/q1.xlsx` are both `Data/Reports/q1.xlsx` in the view. P5 client paths are absolute, set paths relative (as in the tar). Restart the page after a change (`docker compose restart catalog`).
+
+### The page
+
+`/explore?view=NAME&at=YYYY-MM-DD HH:MM&dir=sub/path&q=pattern`
+
+- Top bar: view dropdown (a form: change the selection and press Go); date dropdown with "latest" first, then the backup points of the view, newest first, times in UTC: the distinct P5 backup times (`btime`) of the view's clients and the distinct `tars.packed_at` of its sets (at most 300 per member). A date typed into the URL as `YYYY-MM-DD HH:MM` means the end of that minute (`:59`); `YYYY-MM-DD HH:MM:SS` is exact.
+- Breadcrumb, then folders first, files after, each sorted by name; columns Name / Modification Date / Size; at most 2000 entries per folder.
+- Each file carries a location marker: "on disk" (tar of a set entry is on the pack root), "tape in library: BARCODE", "tape offline: BARCODE", or "no copy known". The tar of a set entry gets its tape location from the P5 index entry of the tar file itself, as `/hit` does (at most 30 tars looked up per page).
+- A set file links to `/hit` (detail and restore command), a P5 file to the search page for its full path (which prints the restore command). The page never restores.
+- The search box searches the view with the same as-of rule (exact name, or glob with `*` and `?`, same rules as the search page).
+
+### The as-of rule
+
+For the chosen time `at` ("latest" = now) a path is shown if some member has a version that exists at `at`:
+
+| Source | Version exists at `at` when |
+|---|---|
+| P5 member | `btime <= at` and (`dtime = 0` or `dtime > at`). A live version row carries `dtime = 2147483647` (P5's "not ended"); `index_sync` updates `dtime` when a version ends (deleted or replaced), so a version is visible from its backup until its `dtime` |
+| Set member | its tar has `packed_at <= at` and (`superseded` IS NULL or `superseded > at`), and the newest version of the path is not a deletion |
+
+mac-pack diffs are cumulative against the base: a diff supersedes the previous diff of the unit, a new base supersedes the old base and the old diffs. Files deleted since the base are recorded by the import as entries with `deleted = 1` in the diff's tar; the newest version of a path decides, so a path whose newest version is a deletion is hidden. If several members have the path, the version with the newest backup time wins (`btime`, or `packed_at`). Folders are derived from the visible files: a folder with nothing visible below it at `at` is not listed.
+
+### Which index serves which query
+
+The folder listing never scans a source table. Both file tables point to a directory row (`dir_id`) and directories know their parent (`parent_id`).
+
+| Query | Index |
+|---|---|
+| directory row of a path (member prefix + view dir) | `dirs.uq_dirs_h` (hash of the full path) |
+| sub-folders of a directory | `dirs.ix_dirs_parent (parent_id)` |
+| files of one directory, P5 | `p5_files.ix_p5_files_dir (dir_id)`; InnoDB adds the primary key (`client`, `eid`, `btime`) to it, so client and `btime` are checked in the index |
+| files of one directory, set | `entries.ix_entries_dir (set_id, dir_id, basename)`; `tars` by primary key for `packed_at` / `superseded` |
+| "is anything visible below this folder" | `dirs.ix_dirs_path (path(255))` range, then the two indexes above, `LIMIT 1` |
+| backup points | `p5_files.ix_p5_files_bt (client, btime)` (loose index scan), `tars.ix_tars_set_packed (set_id, packed_at)` |
+| name search | `names.uq_names_h` / `ix_names_name`, as in `find_file`; set side `entries.ix_entries_basename` |
+
+Measured with `scripts/bench-folder.mjs` (5M generated entries in one set, a 2.5M-file folder, 2000 further folders; private MySQL 8 on a laptop, time includes the `mysql` client spawn): listing a 1250-file folder 113 ms, the folder holding 2000 subfolders 195 ms, the 2.5M-file folder (cut at 2000 entries) 219 ms. Run it with `PATH=<mysql bin>:$PATH node scripts/bench-folder.mjs 5000000`.
+
+`catalog_init` adds missing columns and indexes to an older database (and backfills `dirs.parent_id` and `entries.dir_id`); on a database with a large `p5_files` the two new indexes take a while to build. `index_sync` sets `parent_id` for P5 directories.
 
 ## Move an existing catalogue database into the viewer
 

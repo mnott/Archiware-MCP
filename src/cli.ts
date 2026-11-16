@@ -24,6 +24,7 @@ import { restRequest, restResources, type RestMethod } from "./rest.js";
 import * as lib from "./libops.js";
 import * as gov from "./govops.js";
 import * as cat from "./catalog.js";
+import * as mp from "./macpack.js";
 import * as idx from "./indexsync.js";
 import * as ff from "./findfile.js";
 import * as viewer from "./viewer.js";
@@ -105,6 +106,7 @@ Commands:
   index_status   index_sync state per client (last id/btime, rows), table sizes, detached runs with rows/s
   find_file <name|glob> [--client C] [--since YYYY-MM-DD] [--under /path] [--limit N]   every backed-up version of every matching file, each with all places to fetch it from, cheapest first
   restore_version <path> <versionKey> [--to original|<dir>] [--on-conflict refuse|rename|overwrite] [--force-sync] [--from <location id>] [--client C]   restore one version from its cheapest place; no --yes = preview with planId, then --yes --plan <id>
+  catalog_import_macpack --set NAME [--out <mac-pack OUT dir on the host>] [--source LABEL] | --all [--yes]   import a mac-pack SQLite catalogue (base/diff tars, deleted sidecars, supersession) incrementally via a bulk host path; without --yes only what it would import
   catalog_search <pattern> [--set NAME] [--limit N]   find files (glob or substring) with tar, on-disk and tape location
   catalog_restore <path> --set NAME [--to original|<dir>] [--on-conflict ...]   extract one file from its tar (preview, then --yes --plan <id>)
   catalog_drop --set NAME                         delete a set's catalogue rows, not its tars (needs --yes)
@@ -131,7 +133,7 @@ Options:
   --force  override the "library busy" check on tape_* / clean_drive
 `;
 
-const VALUE_FLAGS = new Set(["drive", "plan", "status", "since", "limit", "pool", "level", "exception", "filter", "retention", "method", "body", "config", "job", "mail-slot", "at", "client", "days", "password-file", "server", "port", "tls", "sender", "user", "recipients", "set", "max", "into", "to", "on-conflict", "host", "dir", "data-dir", "network", "catalog-ip", "db-ip", "p5-index", "pack-root", "subpath", "viewer-user", "p5-base-url", "tz", "db-buffer-pool", "from", "source-tls", "under", ...Object.keys(SETUP_FLAGS)]);
+const VALUE_FLAGS = new Set(["drive", "plan", "status", "since", "limit", "pool", "level", "exception", "filter", "retention", "method", "body", "config", "job", "mail-slot", "at", "client", "days", "password-file", "server", "port", "tls", "sender", "user", "recipients", "set", "max", "into", "to", "on-conflict", "host", "dir", "data-dir", "network", "catalog-ip", "db-ip", "p5-index", "pack-root", "subpath", "viewer-user", "p5-base-url", "tz", "db-buffer-pool", "from", "source-tls", "under", "out", "source", ...Object.keys(SETUP_FLAGS)]);
 
 const BOOL_FLAGS = new Set(["all", "barcode", "check", "detach", "erase-known", "force-sync", "force", "full", "help", "job", "json", "mail", "no-dtime", "no-register", "replan", "rerun", "restart", "simulate", "skip-backup-check", "status", "version", "yes"]);
 
@@ -640,6 +642,11 @@ async function main() {
     case "restore_version": {
       if (!positional[1] || !positional[2]) throw new Error("usage: archiware restore_version <path> <versionKey: mtime-size> [--to original|<dir>] [--on-conflict refuse|rename|overwrite] [--plan <id>] [--force-sync] [--from <location id>] [--client C] [--yes]");
       printResult("restore_version", await ff.restoreFileVersion(cfg, positional[1], positional[2], { ...safetyOf(values, flags, yes), from: values.get("from"), client: values.get("client") }), json);
+      break;
+    }
+    case "catalog_import_macpack": {
+      if (!flags.has("all") && !values.get("set")) throw new Error("usage: archiware catalog_import_macpack --set NAME [--out <mac-pack OUT dir on the host>] [--source LABEL] | --all [--yes]");
+      printResult("catalog_import_macpack", await mp.importMacPack(cfg, { set: values.get("set"), outDir: values.get("out"), source: values.get("source"), all: flags.has("all"), confirm: yes }, cliProgress), json);
       break;
     }
     case "catalog_search": {
