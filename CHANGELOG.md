@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Mac-pack import
+- `catalog_import_macpack` (MCP + CLI, confirm-gated, `--all`) imports mac-pack SQLite catalogues (`<outDir>/catalog/mac-pack.sqlite`) into the file catalogue: base/diff archives as `tars` rows (kind, unit, packed_at, superseded), their files as `entries`, deleted paths from the `.deleted.txt.gz` sidecars as `deleted=1`, and `dirs` with the full parent chain. Incremental — archives already in the catalogue are skipped (only their `superseded` date is synced) — and derived supersession runs after every import (a diff ends at the packed_at of the next archive of its unit; a tar mac-pack removed gets superseded). Bulk path on the P5 host: `sqlite3` tab export with SQL escaping, 5000-row multi-row INSERTs into keyless staging tables, then one transaction; millions of rows in minutes. Config `macpackSets`; without confirm it only reports what it would import.
+
 **Important: single-path restores in 0.2.0 were wrong and are fixed.** In 0.2.0, `restore --at` / `restore --job` restored one path by selecting the whole backup volume (`RestoreSelection addfromvolume`), so a request for one file restored everything on the tape. This no longer happens. P5's CLI and REST cannot select one path of a backup version, so `restore --at` (and `restore_version` for a version on a tape in the library) now prints a full plan and the exact P5 GUI steps and starts no P5 job. Whole volumes are restored only by the explicit `restore_volume`. See `docs/restore.md`.
 
 ### Explore view and mac-pack import
