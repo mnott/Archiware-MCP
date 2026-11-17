@@ -3,8 +3,11 @@
  * index databases on the P5 host, outside P5, restorable without P5.
  *
  * Every SQLite file under the config tree (found by its file header, not its
- * extension) is copied with SQLite's online backup (`sqlite3 .backup`), never
- * with cp/tar, and `PRAGMA integrity_check` is run on each COPY. Everything
+ * extension) is copied WITHOUT ever opening the live file with SQLite (see
+ * sqlitesafe.ts): cp of the db and its -wal into a private temp dir,
+ * `PRAGMA integrity_check` on that copy (up to 3 attempts), then `sqlite3
+ * .backup` from the copy into the destination — which folds the WAL in — and
+ * `PRAGMA integrity_check` again on the destination. Everything
  * else is tarred. SHA256SUMS + manifest.json describe the copy; only a copy
  * that verified gets a VERIFIED marker, and only then older copies are pruned.
  * P5 keeps running; nsdchat is not used for the copy (only for the version
@@ -16,6 +19,7 @@ import { configDir } from "./p5db.js";
 import { nsdchat } from "./transport.js";
 import { hostCommand, P5Error, shellQuote } from "./transport.js";
 import { dateStamp } from "./containerops.js";
+import { SH_DB_BACKUP_LOOP, SH_SNAPSHOT } from "./sqlitesafe.js";
 
 export const CONFIG_BACKUP_WARN_H = 36;
 const RUN_MS = 6 * 3600_000;
@@ -62,25 +66,24 @@ export function backupScript(o: { src: string; root: string; stamp: string; keep
     `KEEP=${Math.max(1, Math.floor(o.keep))}`,
     'D="$ROOT/$STAMP"; T0=$(date +%s)',
     'fail() { echo "p5_config_backup FAILED: $1" >&2; touch "$D/FAILED"; exit 1; }',
-    'mkdir -p "$D/db" || exit 1',
+    'mkdir -p "$D/db" "$D/tmp" || exit 1',
+    SH_SNAPSHOT,
+    'TMPD="$D/tmp"; DBDEST="$D/db"',
+    // the dblist is a snapshot of what exists now: a database P5 creates during the run is not in it (and tar excludes *-wal/*-shm), so tar can never report "file changed as we read it" because of it
     'find "$SRC" -type f | while IFS= read -r f; do [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ] && printf "%s\\n" "${f#$SRC/}"; done > "$D/dblist.txt"',
-    ': > "$D/dbs.tsv"; : > "$D/exclude.txt"',
-    "BAD=0",
-    'while IFS= read -r rel; do',
-    '  mkdir -p "$D/db/$(dirname "$rel")"; printf "%s\\n" "$rel" >> "$D/exclude.txt"',
-    '  sqlite3 -cmd ".timeout 60000" "$SRC/$rel" ".backup \\"$D/db/$rel\\"" || fail "backup of $rel"',
-    '  r=$(sqlite3 "$D/db/$rel" "PRAGMA integrity_check;" | head -n 1); pg=$(sqlite3 "$D/db/$rel" "PRAGMA page_count;")',
-    '  [ "$r" = "ok" ] || BAD=1',
-    '  printf "%s\\t%s\\t%s\\t%s\\n" "$rel" "$(stat -c %s "$D/db/$rel")" "$pg" "$r" >> "$D/dbs.tsv"',
-    'done < "$D/dblist.txt"',
+    ': > "$D/exclude.txt"',
+    'while IFS= read -r rel; do printf "%s\\n" "$rel" >> "$D/exclude.txt"; done < "$D/dblist.txt"',
+    SH_DB_BACKUP_LOOP,
     'for p in "*.lock" "*.tmp" "*-wal" "*-shm" "*-journal"; do printf "%s\\n" "$p" >> "$D/exclude.txt"; done',
     'tar -C "$SRC" --exclude-from="$D/exclude.txt" -cf "$D/config-rest.tar" .; rc=$?',
     '[ "$rc" -le 1 ] || fail "tar exit $rc"',
     'rm -f "$D/exclude.txt" "$D/dblist.txt"',
+    '[ -s "$D/dbs.tsv" ] || fail "no SQLite database copied (empty dblist): nothing was verified"',
     '[ "$BAD" = 0 ] || fail "integrity_check not ok on a copy (see dbs.tsv)"',
+    'rm -rf "${TMPD:?}"',
     'DUR=$(( $(date +%s) - T0 ))',
     'printf \'{"p5Version":"%s","stamp":"%s","durationSeconds":%s,"sqlite3":"%s","databases":[\' "$VER" "$STAMP" "$DUR" "$(command -v sqlite3)" > "$D/manifest.json"',
-    'awk -F"\\t" \'{printf "%s{\\"path\\":\\"%s\\",\\"bytes\\":%s,\\"pageCount\\":%s,\\"integrity\\":\\"%s\\"}", (NR>1?",":""), $1,$2,$3,$4}\' "$D/dbs.tsv" >> "$D/manifest.json"',
+    'awk -F"\\t" \'{printf "%s{\\"path\\":\\"%s\\",\\"bytes\\":%s,\\"integrity\\":\\"%s\\",\\"attempts\\":%s}", (NR>1?",":""), $1,$2,$3,$4}\' "$D/dbs.tsv" >> "$D/manifest.json"',
     'printf "]}\\n" >> "$D/manifest.json"',
     '( cd "$D" && find . -type f ! -name SHA256SUMS ! -name VERIFIED ! -name FAILED -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c --quiet SHA256SUMS ) || fail "SHA256SUMS verify"',
     'date +%s > "$D/VERIFIED"',
@@ -186,7 +189,7 @@ export async function p5ConfigBackup(cfg: ArchiwareConfig, opts: { confirm: bool
     return {
       confirmationRequired: true as const,
       plan: [
-        `copy ${dbs.length} SQLite database(s) with host sqlite3 .backup (online, P5 keeps running), then PRAGMA integrity_check on each copy`,
+        `copy ${dbs.length} SQLite database(s) without ever opening the live files with SQLite: cp of db + -wal into a private temp dir, PRAGMA integrity_check on that copy (up to 3 attempts), then sqlite3 .backup from the copy into the destination and integrity_check again there (P5 keeps running; its -wal/-shm are never checkpointed or deleted by us)`,
         "tar everything else (excluding the databases, *.lock, *.tmp, *-wal, *-shm, *-journal)",
         "write manifest.json and SHA256SUMS, verify, mark VERIFIED",
         `then keep the newest ${cfg.p5ConfigBackupKeep} verified copies (archiware-update-* is never touched)`,

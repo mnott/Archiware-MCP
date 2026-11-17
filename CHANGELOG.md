@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**Safety fix: no tool ever opens a live P5 SQLite file again.** P5's databases are WAL-mode and P5 holds no POSIX locks on them, so any other SQLite connection — including `p5_config_backup`'s and `p5_dr_kit`'s `sqlite3 .backup` on the live file — checkpoints and deletes the `-wal`/`-shm` on close while P5 still has them open; from P5's next write every job-database write fails with "disk I/O error" until P5 restarts (observed 2026-11-16 from a single host `sqlite3` read of `<P5 home>/config/joblog/resources.db`). Both tools now copy each database with plain `cp` (db + `-wal`, never `-shm`) into a private temp dir, verify the copy with `PRAGMA integrity_check` (up to 3 attempts, reported per database in the manifest), and only then run `.backup` from the copy into the destination; nothing in the source directory is ever created, touched or deleted. See `docs/guides/p5-config-backup.md`.
+
 **Important: single-path restores in 0.2.0 were wrong and are fixed.** In 0.2.0, `restore --at` / `restore --job` restored one path by selecting the whole backup volume (`RestoreSelection addfromvolume`), so a request for one file restored everything on the tape. This no longer happens. P5's CLI and REST cannot select one path of a backup version, so `restore --at` (and `restore_version` for a version on a tape in the library) now prints a full plan and the exact P5 GUI steps and starts no P5 job. Whole volumes are restored only by the explicit `restore_volume`. See `docs/restore.md`.
 
 ### Restore browser: performance at the top of a view

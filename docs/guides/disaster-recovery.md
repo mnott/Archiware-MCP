@@ -20,7 +20,7 @@ Destination: `<backupDir>/p5-dr-kit/` (override with `drKitDir`).
 
 | Piece | Content | When written |
 |---|---|---|
-| `<stamp>/config-small/` | `sqlite3 .backup` copies of every SQLite database except `index/`, `joblog/`, `ltfsindex/`; plain copies of the other small config files (key files); the manifest lists every file taken | every run, 7 generations |
+| `<stamp>/config-small/` | copies of every SQLite database except `index/`, `joblog/`, `ltfsindex/` — taken without ever opening the live files with SQLite (cp + private temp dir + `.backup` from the copy, see [p5-config-backup](p5-config-backup.md)); plain copies of the other small config files (key files); the manifest lists every file taken | every run, 7 generations |
 | `<stamp>/compose/` | compose file, Dockerfile, build script, `.env` if present | every run |
 | `<stamp>/kit-small.tar.gz` | config-small + compose + manifest | every run; its size and SHA256 are printed |
 | `<stamp>/manifest.json`, `SHA256SUMS`, `VERIFIED` | P5 version, image name/id/created, hostname/MAC/IP from the compose file, database list; `VERIFIED` only after `PRAGMA integrity_check` on each copy | every run |

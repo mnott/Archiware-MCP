@@ -8,8 +8,11 @@
  * SQLite files in P5's config folder:
  *   <config>/index/backup/bsx_<client>/{files,addrs}.db   the backup index
  *   <config>/customerconfig/resources.db                  resources incl. mail
- * They are opened with `sqlite3 -readonly file:...?immutable=1` on the host
- * (nothing is written, P5 is not disturbed). Needs `sqlite3` on the host.
+ * They are read through a private copy only: cp of the db and its -wal into a
+ * temp dir (never the -shm), queries on the COPY (see sqlitesafe.ts — P5 holds
+ * no POSIX locks, so any SQLite connection on a live WAL-mode file deletes its
+ * -wal/-shm on close and breaks P5; immutable=1 is not safe under writes
+ * either). Needs `sqlite3` on the host.
  */
 
 import type { ArchiwareConfig } from "./config.js";
@@ -30,7 +33,16 @@ export const sqlQuote = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 
 const SEP = "\x1f";
 
-/** Run one read-only SELECT on a P5 SQLite file; rows of fields. */
+/**
+ * Run one read-only SELECT on a P5 SQLite file; rows of fields.
+ * WARNING: opens the live file with `immutable=1`. That reads no locks and
+ * ignores the -wal, so it cannot break P5's WAL — but it promises SQLite the
+ * file never changes, so a query racing P5's writes can fail torn ("database
+ * disk image is malformed"); callers retry. The copy-first rule of
+ * sqlitesafe.ts applies to every operation that would OPEN the live file for
+ * writing or as a WAL participant (.backup, integrity_check, plain -readonly);
+ * those must run on a cp'd copy, never here.
+ */
 export async function sqliteQuery(cfg: ArchiwareConfig, dbFile: string, sql: string, timeoutMs = 120_000): Promise<string[][]> {
   const r = await hostCommand(cfg, ["sqlite3", "-readonly", "-separator", SEP, `file:${dbFile}?immutable=1`, sql], timeoutMs);
   if (r.rc !== 0) throw new P5Error(`sqlite3 on the P5 host failed (is sqlite3 installed there? is ${dbFile} readable?): ${r.stderr.split("\n")[0]}`);

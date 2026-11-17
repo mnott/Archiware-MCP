@@ -6,6 +6,12 @@ P5's configuration and its backup/archive indexes are SQLite files in the config
 
 `p5_config_backup` makes a consistent copy on disk, outside P5, that can be restored without P5. P5 keeps running.
 
+### Never open P5's live SQLite files
+
+P5's databases (`<P5 home>/config/customerconfig/resources.db`, `<P5 home>/config/joblog/resources.db`, `<P5 home>/config/ltokey/ltokey.db`, the backup index `files.db`, ...) are in WAL mode, and the P5 process holds no POSIX/OFD/flock locks on them or on their `-shm` files (`/proc/locks` has no entry for those inodes). Any other SQLite connection — host `sqlite3`, even `sqlite3 -readonly`, even one that only reads — therefore believes it is the only connection: on close it checkpoints and **deletes the `-wal` and `-shm` files while P5 still has them open**. P5 keeps writing to the deleted `-wal`; from its next write every job-database write fails with "disk I/O error" (no new jobs, scheduled jobs "Job not activated") until P5 is restarted. This was observed on 2026-11-16: a single host `sqlite3` read of `<P5 home>/config/joblog/resources.db` during a running job broke the job database for the rest of the day.
+
+So no tool here ever opens a live P5 database with SQLite. Per database the copy is taken with plain `cp` (db and `-wal`, never `-shm`) into a private temp dir — a read-only open, no SQLite code, nothing created or deleted in the source directory — and every SQLite operation (`PRAGMA integrity_check`, `.backup` into the destination) runs on the **copy**. Because `cp` is not atomic against P5's writes, the copy is re-taken (up to 3 attempts, short pause) until it passes the check; a copy that passes is a consistent state.
+
 ### P5's own copy on container volumes (offsite)
 
 P5 itself writes a copy of its configuration database to the last volume of every backup job, and on container (disk or cloud) volumes also a copy of the backup indexes. The job protocol says so in its closing notice. A small backup plan that writes to a container volume backed by cloud storage therefore gives you an offsite copy of configuration and indexes every day, at no extra effort:
@@ -21,8 +27,8 @@ Restoring from it needs a P5 with the same cloud credentials and the container v
 1. Set `backupDir` (and optionally `p5ConfigBackupKeep`, default 7) in the config. `sqlite3`, `flock`, `ionice` and `sha256sum` must exist on the P5 host (the tool tells you which is missing).
 2. Look at the plan: `archiware p5_config_backup` (sources, destination, estimated size, free space). Nothing is written.
 3. Run it: `archiware p5_config_backup --yes`. It
-   - finds every SQLite database under the config tree by its file header (not its extension) and copies each with SQLite's online backup (`sqlite3 .backup`), never with cp or tar;
-   - runs `PRAGMA integrity_check` on each copy;
+   - finds every SQLite database under the config tree by its file header (not its extension) and copies each without ever opening the live file with SQLite: `cp` of db + `-wal` into a private temp dir, then `sqlite3 .backup` from that copy into the destination (which folds the WAL in);
+   - runs `PRAGMA integrity_check` on the temp copy (up to 3 attempts) and again on the destination;
    - tars everything else (no databases, no lock, tmp, wal, shm or journal files);
    - writes `manifest.json` (P5 version, databases with size and page count, integrity result, duration) and `SHA256SUMS`, verifies them and marks the copy `VERIFIED`;
    - only then deletes copies beyond the newest N verified ones (and copies marked `FAILED`). `archiware-update-*` directories are never touched.
@@ -67,7 +73,7 @@ Restore without P5:
 
 - The integrity check reads each copied database completely; for a 10 GB index that takes minutes. Plan the run for a quiet hour.
 - Copies need roughly the size of the config tree each; with the default of 7 keep free space for 7 times that, or lower `p5ConfigBackupKeep`.
-- A database that P5 writes heavily during the copy makes the online backup restart; if a run fails, the failed copy is marked `FAILED` and older copies stay.
+- A database P5 writes heavily during the copy can make every `cp` attempt fail its integrity check (the copy raced with a write); after 3 attempts the run fails clearly per database, the failed copy is marked `FAILED` and older copies stay.
 - The copy sits on the same host as P5 unless `backupDir` is on another disk or share; let your host backup or P5's own plan carry it away.
 - Optional extra, not a backup: P5 Archive Export and the ArchiveIndex inventory TSV export give a human-readable list of archive contents. They cannot restore P5.
 
