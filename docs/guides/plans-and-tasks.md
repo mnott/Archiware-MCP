@@ -57,7 +57,7 @@ Paths are as the P5 container sees them (docker mode).
 ## Watch out
 
 - Every mutating command only prints what it would do until `--yes` / `confirm: true`.
-- `run-once` writes to tape. `run-once-cleanup` only deletes plans named `mcp-once-*` and refuses while a job of it is active.
+- `run-once` writes to tape. `run-once-cleanup` only deletes plans named `mcp-once-*`, refuses while a job of it is running or pending, and stops its remaining scheduled jobs first (they are listed as `stoppedScheduled`).
 - `delete_plan` and `task set-dirs` exist too; `task set-dirs` reads the value back and reports an error if P5 stored it differently. One directory per task always works.
 - A dry run job shows up as a job; it is safe, but wait for it before starting the real one.
 

@@ -17,6 +17,7 @@ import {
   type CallResult,
 } from "./transport.js";
 import { deletePlan, kbToHuman, mutate, wouldRunSteps } from "./operations.js";
+import { jobCancel } from "./restops.js";
 
 const out = (r: CallResult | undefined): string | null => {
   if (!r || r.rc !== 0) return null;
@@ -371,21 +372,50 @@ export async function runTasksOnce(
   }
 }
 
-/** Delete a temporary run-once plan (only plans named mcp-once-*, only when no job of it is active). */
+/**
+ * Delete a temporary run-once plan (only plans named mcp-once-*).
+ * Only running and pending jobs block the delete; the scheduled jobs P5 creates for the
+ * parked event are stopped first via job_cancel (REST DELETE, falling back to nsdchat
+ * `Job <id> stop`), then the plan is deleted. Without confirm the dry run lists the
+ * scheduled jobs that WOULD be stopped.
+ */
 export async function runTasksOnceCleanup(cfg: ArchiwareConfig, planId: string, confirm: boolean) {
   checkName("plan", planId);
   const d = (await nsdchatCalls(cfg, [["BackupPlan", planId, "describe"]]))[0];
   const name = out(d);
   if (d.rc !== 0 || !name) throw new P5Error(`no such backup plan: ${planId}`);
   if (!name.startsWith(ONCE_PREFIX)) throw new P5Error(`refusing: plan ${planId} ("${name}") is not a temporary ${ONCE_PREFIX}* plan`);
-  if (!confirm) return mutate(cfg, ["BackupPlan", planId, "delete"], false, `Deletes the temporary run-once plan ${planId} ("${name}") if none of its jobs is running or pending.`);
+  // The scheduled jobs of the parked event belong to the temp plan and must be stopped, not waited for.
+  // `Job pending` lists every job in the job database (the same ids as `Job names`, so calling
+  // that adds nothing); only `Job <id> status` tells running/pending from scheduled.
   const act = await nsdchatCalls(cfg, [["Job", "running"], ["Job", "pending"]]);
-  const ids = [...parseTclList(out(act[0])), ...parseTclList(out(act[1]))];
-  if (ids.length) {
-    const ds = await nsdchatCalls(cfg, ids.map((i) => ["Job", i, "describe"]));
-    const busy = ids.filter((_, i) => out(ds[i])?.startsWith(`${name} - `));
-    if (busy.length) throw new P5Error(`plan ${planId} still has active job(s): ${busy.join(", ")}`);
+  const allIds = [...new Set([...parseTclList(out(act[0])), ...parseTclList(out(act[1]))])];
+  let busy: string[] = [];
+  let scheduled: string[] = [];
+  if (allIds.length) {
+    const ds = await nsdchatCalls(cfg, allIds.map((i) => ["Job", i, "describe"]));
+    const mine = allIds.filter((_, i) => out(ds[i])?.startsWith(`${name} - `));
+    // one round trip: the status of every job of this plan (running/pending block, scheduled stop)
+    const sts = await nsdchatCalls(cfg, mine.map((i) => ["Job", i, "status"]));
+    mine.forEach((id, i) => {
+      const s = (out(sts[i]) ?? "").toLowerCase();
+      if (s === "running" || s === "pending") busy.push(id);
+      else if (s === "scheduled") scheduled.push(id);
+    });
   }
-  return deletePlan(cfg, planId, true);
+  if (!confirm) {
+    const stopNote = scheduled.length ? ` Scheduled job(s) ${scheduled.join(", ")} of this plan WOULD be stopped first.` : "";
+    const busyNote = busy.length ? ` Active job(s) of this plan: ${busy.join(", ")}.` : "";
+    return mutate(cfg, ["BackupPlan", planId, "delete"], false, `Deletes the temporary run-once plan ${planId} ("${name}") if none of its jobs is running or pending.${stopNote}${busyNote}`);
+  }
+  if (busy.length) throw new P5Error(`plan ${planId} still has active job(s): ${busy.join(", ")}`);
+  const stoppedScheduled: string[] = [];
+  for (const id of scheduled) {
+    const r = await jobCancel(cfg, id, true);
+    if ("canceled" in r && r.canceled === false) throw new P5Error(`plan ${planId}: scheduled job ${id} could not be stopped (${r.via ?? "?"}${r.restError ? `: ${r.restError}` : ""})`);
+    stoppedScheduled.push(id);
+  }
+  const res = await deletePlan(cfg, planId, true);
+  return { ...(res as object), stoppedScheduled };
 }
 
