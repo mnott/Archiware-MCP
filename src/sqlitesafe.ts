@@ -57,16 +57,16 @@ const SNAPSHOT_LINES = [
 
 export const SH_SNAPSHOT = SNAPSHOT_LINES.join("\n");
 
-/** The per-database loop body of a backup script: iterates $D/dblist.txt, writes `rel\tbytes\tintegrity\tattempts` to $D/dbs.tsv. Needs SRC, D, TMPD (a private temp dir) and snap_copy defined; sets BAD=1 when a destination copy fails integrity_check. Only the copies are ever opened by sqlite3; the sources are read by cp alone. */
+/** The per-database loop body of a backup script: iterates $D/dblist.txt, writes `rel\tbytes\tintegrity\tattempts` to $D/dbs.tsv. Needs SRC, D, DBDEST (the destination folder for the database copies), TMPD (a private temp dir) and snap_copy defined; sets BAD=1 when a destination copy fails integrity_check. Only the copies are ever opened by sqlite3; the sources are read by cp alone. */
 export const SH_DB_BACKUP_LOOP = [
   ': > "$D/dbs.tsv"; BAD=0',
   'while IFS= read -r rel; do',
-  '  mkdir -p "$D/db/$(dirname "$rel")"',
+  '  mkdir -p "$DBDEST/$(dirname "$rel")"',
   '  snap_copy "$SRC/$rel" "$TMPD/$(printf "%s" "$rel" | tr / _)" || fail "copy of $rel (see the SNAP lines; the source was only read, never opened by SQLite)"',
   "  attempts=$SNAP_ATTEMPT_USED",
-  '  sqlite3 "$SNAP" ".backup \\"$D/db/$rel\\"" || fail "backup of the copy of $rel"',
-  '  r=$(sqlite3 "$D/db/$rel" "PRAGMA integrity_check;" | head -n 1)',
+  '  sqlite3 "$SNAP" ".backup \\"$DBDEST/$rel\\"" || fail "backup of the copy of $rel"',
+  '  r=$(sqlite3 "$DBDEST/$rel" "PRAGMA integrity_check;" | head -n 1)',
   '  [ "$r" = "ok" ] || BAD=1',
-  '  printf "%s\\t%s\\t%s\\t%s\\n" "$rel" "$(stat -c %s "$D/db/$rel")" "$r" "$attempts" >> "$D/dbs.tsv"',
+  '  printf "%s\\t%s\\t%s\\t%s\\n" "$rel" "$(stat -c %s "$DBDEST/$rel")" "$r" "$attempts" >> "$D/dbs.tsv"',
   'done < "$D/dblist.txt"',
 ].join("\n");

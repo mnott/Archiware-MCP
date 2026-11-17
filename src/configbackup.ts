@@ -68,7 +68,7 @@ export function backupScript(o: { src: string; root: string; stamp: string; keep
     'fail() { echo "p5_config_backup FAILED: $1" >&2; touch "$D/FAILED"; exit 1; }',
     'mkdir -p "$D/db" "$D/tmp" || exit 1',
     SH_SNAPSHOT,
-    'TMPD="$D/tmp"',
+    'TMPD="$D/tmp"; DBDEST="$D/db"',
     // the dblist is a snapshot of what exists now: a database P5 creates during the run is not in it (and tar excludes *-wal/*-shm), so tar can never report "file changed as we read it" because of it
     'find "$SRC" -type f | while IFS= read -r f; do [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ] && printf "%s\\n" "${f#$SRC/}"; done > "$D/dblist.txt"',
     ': > "$D/exclude.txt"',
