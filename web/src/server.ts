@@ -12,7 +12,8 @@ import { request as httpsRequest } from "node:https";
 import type { TLSSocket } from "node:tls";
 import { DatabaseSync } from "node:sqlite";
 import mysql from "mysql2/promise";
-import { backupPoints, listDir, searchView, MAX_ENTRIES, type Query, type View, type ViewFile } from "./explore.js";
+import { backupPoints, pageDir, statFile, folderSources, searchView, MAX_SEARCH, type Query, type View, type ViewFile } from "./explore.js";
+import { EXPLORE_CSS, EXPLORE_JS } from "./exploreclient.js";
 
 // ---------------------------------------------------------------- config
 
@@ -175,12 +176,12 @@ function loginPage(next: string, error = ""): string {
   return page("Login", `<div class="card" style="max-width:24rem;margin:2rem auto"><h1>Log in</h1>${error ? `<p><span class="tag bad">${esc(error)}</span></p>` : ""}<form class="login" method="post" action="login"><input type="hidden" name="next" value="${esc(next)}"><label>User<input type="text" name="username" autocomplete="username" autofocus required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><button type="submit">Log in</button></form></div>`, false);
 }
 
-function readForm(req: IncomingMessage): Promise<URLSearchParams> {
+function readForm(req: IncomingMessage, max = 8192): Promise<URLSearchParams> {
   return new Promise((resolve, reject) => {
     let body = "";
     req.on("data", (c: Buffer) => {
       body += c;
-      if (body.length > 8192) { req.destroy(); reject(new Error("too large")); }
+      if (body.length > max) { req.destroy(); reject(new Error("too large")); }
     });
     req.on("end", () => resolve(new URLSearchParams(body)));
     req.on("error", reject);
@@ -340,7 +341,7 @@ pre{background:#263238;color:#eceff1;padding:.7rem;border-radius:4px;overflow-x:
 
 function page(title: string, body: string, authed = true): string {
   const p5 = cfg.p5BaseUrl ? `<a href="${esc(cfg.p5BaseUrl)}" target="_blank" rel="noopener">P5 web UI</a>` : "";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}</style></head><body><header><b>Archive catalogue</b>${authed ? `<a href="./">Search</a>${views.length ? '<a href="explore">Explore</a>' : ""}<a href="sets">Sets</a>` : ""}<span class="sp"></span>${p5}${authed ? '<a href="logout">Log out</a>' : ""}</header><main>${body}</main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}</style></head><body><header><b>Archive catalogue</b>${authed ? `<a href="./">Search</a>${views.length ? '<a href="explore">Browse</a>' : ""}<a href="sets">Sets</a>` : ""}<span class="sp"></span>${p5}${authed ? '<a href="logout">Log out</a>' : ""}</header><main>${body}</main></body></html>`;
 }
 
 const tarTag = (d: boolean) => (d ? `<span class="tag ok">tar on disk</span>` : `<span class="tag warn">tar not on disk</span>`);
@@ -503,18 +504,17 @@ async function searchPage(u: URL): Promise<string> {
   return page("Search", `<div class="card"><form class="s" method="get" action="./"><input type="text" name="q" value="${esc(pattern)}" placeholder="file name, or a glob like *.pdf" autofocus><input type="text" name="under" value="${esc(under)}" placeholder="only below path (optional)" style="flex:0 1 14rem;padding:.55rem;border:1px solid var(--line);border-radius:4px;font-size:1rem"><button>Search</button></form><p class="mut" style="margin:.5rem 0 0">Searches file names in every backup (P5 backup index and tars): substring, or glob with <code>*</code> and <code>?</code>; a pattern with a <code>/</code> also matches the directory. Each version (modification time + size) lists every place it can be fetched from, cheapest first.</p></div>${result}`);
 }
 
-async function hitPage(u: URL): Promise<string> {
-  const set = u.searchParams.get("set") ?? "";
-  const path = u.searchParams.get("path") ?? "";
+/** Inner HTML of the /hit detail (null = not in the catalogue). */
+async function hitHtml(set: string, path: string): Promise<string | null> {
   const [rows] = await pool.query("SELECT s.name AS sname, s.source_root, e.path, e.size, e.mtime, t.name AS tname, t.path AS tpath, t.sha256, t.bytes AS tbytes FROM entries e JOIN sets s ON s.id=e.set_id JOIN tars t ON t.id=e.tar_id WHERE s.name=? AND e.path=? AND BINARY e.path=BINARY ?", [set, path, path]);
   const h = (rows as Record<string, unknown>[])[0];
-  if (!h) return page("Not found", `<div class="card">Not in the catalogue.</div>`);
+  if (!h) return null;
   const disk = onDisk(String(h.tpath));
   const tape = await tapeVersions(String(h.tpath));
   const origAbs = `/${String(h.source_root).replace(/^\/+|\/+$/g, "")}/${String(h.path)}`.replace(/^\/\//, "/");
   const cli = `${cfg.cliName} catalog_restore ${shq(String(h.path))} --set ${shq(set)}\n# lands in ${destText(origAbs)} (default restore folder)\n# then: ${cfg.cliName} catalog_restore ${shq(String(h.path))} --set ${shq(set)} --yes --plan <planId>`;
   const mcp = `catalog_restore {"path": ${JSON.stringify(h.path)}, "set": ${JSON.stringify(set)}}   then   {"path": ..., "set": ..., "confirm": true, "planId": "<planId>"}`;
-  return page(String(h.path), `<div class="card"><h1 class="path">${esc(h.path)}</h1><table>
+  return `<div class="card"><h1 class="path">${esc(h.path)}</h1><table>
 <tr><th>Set</th><td>${esc(set)} <span class="mut">(source ${esc(h.source_root)})</span></td></tr>
 <tr><th>Size</th><td>${human(Number(h.size))} (${esc(h.size)} bytes)</td></tr>
 <tr><th>Modified</th><td>${esc(fmtTime(h.mtime))}</td></tr>
@@ -522,7 +522,13 @@ async function hitPage(u: URL): Promise<string> {
 <tr><th>Tape</th><td>${tapeHtml(tape)}</td></tr></table></div>
 <div class="card"><h2>Restore</h2><p>This page only reads. Restores are confirm-gated in the MCP server / CLI. ${disk ? "The tar is on disk, so the file is extracted from it." : "The tar is not on disk: the command restores it from tape first (a tape in the library is needed; see Tape above)."}</p>
 <p class="mut">CLI (the first run only prints the plan: ${esc(planNote)}):</p><pre>${esc(cli)}</pre><p class="mut">MCP tool (first without <code>confirm</code>):</p><pre>${esc(mcp)}</pre>
-${cfg.p5BaseUrl ? `<p><a href="${esc(cfg.p5BaseUrl)}" target="_blank" rel="noopener">Open the P5 web UI</a></p>` : ""}</div>`);
+${cfg.p5BaseUrl ? `<p><a href="${esc(cfg.p5BaseUrl)}" target="_blank" rel="noopener">Open the P5 web UI</a></p>` : ""}</div>`;
+}
+
+async function hitPage(u: URL): Promise<string> {
+  const path = u.searchParams.get("path") ?? "";
+  const h = await hitHtml(u.searchParams.get("set") ?? "", path);
+  return h === null ? page("Not found", `<div class="card">Not in the catalogue.</div>`) : page(path, h);
 }
 
 async function setsPage(): Promise<string> {
@@ -577,16 +583,19 @@ const stampS = (unix: number): string => new Date(unix * 1000).toISOString().rep
 interface Mark {
   text: string;
   cls: "ok" | "warn" | "bad";
+  kind: "disk" | "tape" | "offline" | "none";
+  codes: string[];
 }
 
 /** Location markers of the files of one page: set entries by their tar (disk, else tape; at most 30 tars looked up), P5 rows by pid in addrs.db. */
 async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
   const out = new Map<ViewFile, Mark>();
   const tapeMark = (vs: TapeVersion[]["length"] extends never ? never : { barcode: string; label: string; where: string }[]): Mark => {
-    if (vs.length === 0) return { text: "no copy known", cls: "warn" };
+    if (vs.length === 0) return { text: "no copy known", cls: "warn", kind: "none", codes: [] };
     const inLib = vs.some((x) => /slot|drive/.test(x.where) && !/not in/.test(x.where));
     const codes = [...new Set(vs.map((x) => x.barcode || x.label))].join(", ");
-    return inLib ? { text: `tape in library: ${codes}`, cls: "ok" } : { text: `tape offline: ${codes}`, cls: "bad" };
+    const cl = [...new Set(vs.map((x) => x.barcode || x.label))];
+    return inLib ? { text: `tape in library: ${codes}`, cls: "ok", kind: "tape", codes: cl } : { text: `tape offline: ${codes}`, cls: "bad", kind: "offline", codes: cl };
   };
   const tars = new Map<string, Mark>();
   let looked = 0;
@@ -594,9 +603,9 @@ async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
     if (f.source.kind !== "set") continue;
     const tp = f.source.tarPath;
     if (!tars.has(tp)) {
-      if (onDisk(tp)) tars.set(tp, { text: "on disk", cls: "ok" });
+      if (onDisk(tp)) tars.set(tp, { text: "on disk", cls: "ok", kind: "disk", codes: [] });
       else if (looked++ < 30) tars.set(tp, tapeMark((await tapeVersions(tp)).versions.flatMap((v) => v.volumes)));
-      else tars.set(tp, { text: "tape ?", cls: "warn" });
+      else tars.set(tp, { text: "tape ?", cls: "warn", kind: "none", codes: [] });
     }
     out.set(f, tars.get(tp)!);
   }
@@ -640,47 +649,319 @@ async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
 
 const fileHref = (f: ViewFile): string => (f.source.kind === "set" ? hitUrl(f.source.set, f.source.path) : `./?q=${encodeURIComponent(f.source.path)}`);
 
-async function explorePage(u: URL): Promise<string> {
-  if (views.length === 0) return page("Explore", `<div class="card">No views configured (key <code>views</code> in config.json).</div>`);
-  const view = views.find((v) => v.name === u.searchParams.get("view")) ?? views[0];
-  const atRaw = (u.searchParams.get("at") ?? "").trim();
-  const at = parseAt(atRaw);
-  const dir = (u.searchParams.get("dir") ?? "").replace(/^\/+|\/+$/g, "").replace(/\/{2,}/g, "/");
-  const q = (u.searchParams.get("q") ?? "").trim();
-  const atQ = at === null ? "" : `&at=${encodeURIComponent(atRaw)}`;
-  const link = (d: string) => `explore?view=${encodeURIComponent(view.name)}${atQ}${d ? `&dir=${encodeURIComponent(d)}` : ""}`;
-  const points = await backupPoints(exploreQuery, view);
-  const opts = ["<option value=\"\">latest</option>"];
-  let matched = at === null;
-  for (const p of points) {
-    const v = stampS(p);
-    const sel = !matched && at !== null && p <= at && v.slice(0, 16) === atRaw.slice(0, 16);
-    if (sel) matched = true;
-    opts.push(`<option value="${esc(v)}"${sel ? " selected" : ""}>${esc(v.slice(0, 16))}</option>`);
-  }
-  if (!matched) opts.splice(1, 0, `<option value="${esc(atRaw)}" selected>${esc(atRaw)}</option>`);
-  const bar = `<form class="s" method="get" action="explore"><select name="view">${views.map((v) => `<option${v.name === view.name ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select><select name="at">${opts.join("")}</select><input type="hidden" name="dir" value="${esc(dir)}"><input type="text" name="q" value="${esc(q)}" placeholder="search in this view (name or glob)"><button>Go</button></form>`;
-  const crumbs = [`<a href="${link("")}">${esc(view.name)}</a>`];
-  let acc = "";
-  for (const part of dir ? dir.split("/") : []) {
-    acc = acc ? `${acc}/${part}` : part;
-    crumbs.push(`<a href="${link(acc)}">${esc(part)}</a>`);
-  }
-  const mark = (m: Mark | undefined) => (m ? `<span class="tag ${m.cls}">${esc(m.text)}</span>` : "");
-  const fileRow = (f: ViewFile, m: Map<ViewFile, Mark>, label: string) => `<tr><td class="path"><a href="${esc(fileHref(f))}">${esc(label)}</a></td><td class="h">${esc(f.mtime ? stampS(f.mtime) : "")}</td><td class="n">${human(f.size)}</td><td class="h mut">${esc(stampS(f.backupTime).slice(0, 16))}</td><td>${mark(m.get(f))}</td></tr>`;
-  const head = `<tr><th>Name</th><th class="h">Modification Date</th><th class="n">Size</th><th class="h">Backup</th><th>Location</th></tr>`;
-  const asOf = at === null ? "latest" : stampS(at);
-  if (q) {
-    const r = await searchView(exploreQuery, view, at, q);
-    const marks = await fileMarks(r.files);
-    return page("Explore", `<div class="card">${bar}</div><div class="card"><h2>${r.files.length}${r.truncated ? "+" : ""} result(s) for <code>${esc(q)}</code> in ${esc(view.name)} <span class="mut">(as of ${esc(asOf)})</span></h2>${r.files.length ? `<table>${head}${r.files.map((f) => fileRow(f, marks, f.path)).join("")}</table>` : `<p class="mut">Nothing found.</p>`}${r.truncated ? `<p class="mut">Only the first results are shown; narrow the pattern.</p>` : ""}<p><a href="${link(dir)}">Back to the folder</a></p></div>`);
-  }
-  const l = await listDir(exploreQuery, view, at, dir);
-  const marks = await fileMarks(l.files);
-  const up = dir ? `<tr><td colspan="5"><a href="${link(dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "")}">..</a></td></tr>` : "";
-  const rows = l.folders.map((f) => `<tr><td class="path"><a href="${link(dir ? `${dir}/${f.name}` : f.name)}">${esc(f.name)}/</a></td><td class="h"></td><td class="n"></td><td class="h"></td><td></td></tr>`).join("") + l.files.map((f) => fileRow(f, marks, f.name)).join("");
-  return page("Explore", `<div class="card">${bar}</div><div class="card"><h1>${crumbs.join(" / ")}</h1><p class="mut">As of ${esc(asOf)}.${l.truncated ? ` More than ${MAX_ENTRIES} entries: the listing is cut.` : ""}</p><table>${head}${up}${rows}</table>${l.folders.length + l.files.length === 0 ? `<p class="mut">Empty at this point in time.</p>` : ""}</div>`);
+// ---------------------------------------------------------------- restore browser (/explore, /selection, /restore, /details; data logic in explore.ts)
+
+const ITEMS_PER_PAGE = 200;
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** "28-Sep-2022 09:19" (UTC) */
+const fmtDate = (unix: number): string => {
+  if (!unix) return "";
+  const d = new Date(unix * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getUTCDate())}-${MON[d.getUTCMonth()]}-${d.getUTCFullYear()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+};
+/** "1.37 MiB"; "--" for folders */
+const sizeText = (b: number): string => (b >= 1024 ** 4 ? `${(b / 1024 ** 4).toFixed(2)} TiB` : b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GiB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(2)} MiB` : b >= 1024 ? `${(b / 1024).toFixed(2)} KiB` : `${b} B`);
+
+const ICON = {
+  folder: `<svg width="16" height="14" viewBox="0 0 16 14" aria-label="folder"><path d="M1 2h5l1.5 1.5H15V12H1z" fill="#e0b64a" stroke="#b58a1e"/></svg>`,
+  file: `<svg width="14" height="16" viewBox="0 0 14 16" aria-label="file"><path d="M2 1h7l3 3v11H2z" fill="#fff" stroke="#7f8b95"/><path d="M9 1v3h3" fill="none" stroke="#7f8b95"/></svg>`,
+  link: `<svg width="14" height="16" viewBox="0 0 14 16" aria-label="symlink"><path d="M2 1h7l3 3v11H2z" fill="#fff" stroke="#7f8b95"/><path d="M4 11l5-5M6 6h3v3" fill="none" stroke="#3b78b5"/></svg>`,
+  cal: `<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="2.5" width="12" height="10" rx="1" fill="#fff" stroke="currentColor"/><path d="M1 5.5h12M4 1v3M10 1v3" stroke="currentColor"/></svg>`,
+};
+
+type SortKey = "name" | "size" | "mtime";
+interface Ctx {
+  view: View;
+  atRaw: string;
+  at: number | null;
+  dir: string;
+  q: string;
+  sort: SortKey;
+  desc: boolean;
+  pageNo: number;
 }
+function ctxOf(sp: URLSearchParams): Ctx | null {
+  const view = views.find((v) => v.name === sp.get("view")) ?? views[0];
+  if (!view) return null;
+  const atRaw = (sp.get("at") ?? "").trim();
+  const sortRaw = sp.get("sort");
+  const sort: SortKey = sortRaw === "size" || sortRaw === "mtime" ? sortRaw : "name";
+  return { view, atRaw, at: parseAt(atRaw), dir: (sp.get("dir") ?? "").replace(/^\/+|\/+$/g, "").replace(/\/{2,}/g, "/"), q: (sp.get("q") ?? "").trim(), sort, desc: sp.get("desc") === "1", pageNo: Math.max(1, Math.floor(Number(sp.get("page")) || 1)) };
+}
+/** explore URL of a context with overrides */
+function exUrl(c: Ctx, o: Partial<Ctx & { sort: SortKey }> = {}): string {
+  const x = { ...c, ...o };
+  const q = new URLSearchParams({ view: x.view.name });
+  if (x.atRaw) q.set("at", x.atRaw);
+  if (x.dir) q.set("dir", x.dir);
+  if (x.q) q.set("q", x.q);
+  if (x.sort !== "name" || x.desc) q.set("sort", x.sort);
+  if (x.desc) q.set("desc", "1");
+  if (x.pageNo > 1) q.set("page", String(x.pageNo));
+  return `explore?${q.toString()}`;
+}
+const hid = (name: string, v: string): string => `<input type="hidden" name="${esc(name)}" value="${esc(v)}">`;
+const ctxHidden = (c: Ctx, skip: string[] = []): string => [["view", c.view.name], ["at", c.atRaw], ["dir", c.dir], ["q", c.q], ["sort", c.sort], ["desc", c.desc ? "1" : ""], ["page", String(c.pageNo)]].filter(([k]) => !skip.includes(k)).map(([k, v]) => hid(k, v)).join("");
+
+const sessionKey = (req: IncomingMessage): string => {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === COOKIE) return createHash("sha256").update(part.slice(i + 1).trim()).digest("hex").slice(0, 32);
+  }
+  return "";
+};
+
+const SEL_DDL = "CREATE TABLE IF NOT EXISTS restore_selection (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, session VARCHAR(64) NOT NULL, view VARCHAR(190) NOT NULL, at BIGINT NOT NULL, path TEXT NOT NULL, path_h BINARY(16) NOT NULL, kind CHAR(1) NOT NULL, added DATETIME NOT NULL, UNIQUE KEY uq_sel (session, view, at, path_h)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+let selReady: Promise<void> | null = null;
+function selTable(): Promise<void> {
+  selReady ??= Promise.resolve(pool.query(SEL_DDL)).then(() => undefined, () => undefined); // no CREATE right: fine when catalog_init made it
+  return selReady;
+}
+interface SelItem {
+  id?: number;
+  view: string;
+  at: number;
+  path: string;
+  kind: "f" | "d";
+}
+const selList = async (session: string): Promise<SelItem[]> => {
+  await selTable();
+  const [rows] = await pool.query("SELECT id, view, at, path, kind FROM restore_selection WHERE session=? ORDER BY view, at, kind DESC, path LIMIT 5000", [session]);
+  return (rows as Record<string, unknown>[]).map((r) => ({ id: Number(r.id), view: String(r.view), at: Number(r.at), path: String(r.path), kind: String(r.kind) === "d" ? "d" : "f" }));
+};
+const selCount = async (session: string): Promise<number> => {
+  try {
+    await selTable();
+    const [rows] = await pool.query("SELECT COUNT(*) AS c FROM restore_selection WHERE session=?", [session]);
+    return Number((rows as { c: number }[])[0]?.c ?? 0);
+  } catch {
+    return 0;
+  }
+};
+/** "f:path" / "d:path" form values -> items */
+const parseItems = (vals: string[], view: string, at: number): SelItem[] =>
+  vals.flatMap((v) => (/^[fd]:./.test(v) ? [{ view, at, kind: v[0] as "f" | "d", path: v.slice(2).replace(/^\/+|\/+$/g, "") }] : [])).filter((i) => i.path && !i.path.split("/").includes("..")).slice(0, 1000);
+
+/** Shell of the restore browser: top bar, sidebar (restore selection + views), content. */
+function shell(title: string, active: string, nSel: number, content: string, sideView = ""): string {
+  const p5 = cfg.p5BaseUrl ? `<a href="${esc(cfg.p5BaseUrl)}" target="_blank" rel="noopener">P5 web UI</a>` : "";
+  const side = `<nav class="side"><h3>RESTORE</h3><a href="selection"${active === "selection" ? ' class="on"' : ""}><span>Restore selection</span><span class="badge">${nSel}</span></a><h3>BROWSE</h3>${views.map((v) => `<a href="explore?view=${encodeURIComponent(v.name)}"${v.name === sideView ? ' class="on"' : ""}><span>${esc(v.name)}</span></a>`).join("")}</nav>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}${EXPLORE_CSS}</style></head><body><div class="top"><b>Archive catalogue</b><a href="./">Search</a><a href="explore" class="on">Browse</a><a href="sets">Sets</a><span class="sp"></span>${p5}<a href="logout">Log out</a></div><div class="app">${side}<div class="main">${content}</div></div><script src="explore.js"></script></body></html>`;
+}
+
+const whereBadge = (m: Mark | undefined): string => {
+  if (!m) return "";
+  if (m.kind === "disk") return `<span class="w disk">disk</span>`;
+  if (m.kind === "tape") return `<span class="w tape" title="${esc(m.text)}">tape</span>`;
+  if (m.kind === "offline") return `<span class="w off" title="${esc(m.text)}">offline ${esc(m.codes.join(", "))}</span>`;
+  return `<span class="w" title="${esc(m.text)}">?</span>`;
+};
+
+async function explorePage(u: URL, session: string): Promise<string> {
+  const nSel = await selCount(session);
+  const c = ctxOf(u.searchParams);
+  if (!c) return shell("Browse", "", nSel, `<div class="note">No views configured (key <code>views</code> in config.json).</div>`);
+  const { view } = c;
+  const points = (await backupPoints(exploreQuery, view)).slice(0, 20);
+  const shown = c.at ?? points[0] ?? Math.floor(Date.now() / 1000);
+  const dd = `<details class="dd"><summary>${ICON.cal}<span>${esc(fmtDate(shown))}</span> &#9662;</summary><div class="menu">${points
+    .map((p, i) => `<a href="${esc(exUrl({ ...c, atRaw: stampS(p), pageNo: 1 }))}"><i>${(c.at === null ? i === 0 : p === c.at) ? "&#10003;" : ""}</i>${esc(fmtDate(p))}</a>`)
+    .join("")}<details><summary>more options ...</summary><form method="get" action="explore">${ctxHidden(c, ["at", "page"])}<input type="datetime-local" name="at" value="${esc(c.at === null ? "" : stampS(c.at).slice(0, 16).replace(" ", "T"))}" required><button class="btn">Go</button></form></details></div></details>`;
+  const bar = `<div class="tb"><button type="button" class="btn ghost" id="sbtn">Search</button><form id="sbox" method="get" action="explore"${c.q ? ' class="show"' : ""}>${ctxHidden(c, ["q", "page"])}<input type="text" name="q" value="${esc(c.q)}" placeholder="name or glob in ${esc(view.name)}"><button class="btn">Find</button>${c.q ? `<a class="btn ghost" href="${esc(exUrl({ ...c, q: "", pageNo: 1 }))}">Clear</a>` : ""}</form><span class="sp"></span>${dd}</div>`;
+  const segs = c.dir ? c.dir.split("/") : [];
+  const up = segs.length ? segs.slice(0, -1).join("/") : "";
+  const crumbs = [`<a class="btn ghost" href="${esc(exUrl({ ...c, dir: up, q: "", pageNo: 1 }))}" title="up">&#8592;</a>`, `<a class="btn ghost" href="${esc(exUrl({ ...c, dir: "", q: "", pageNo: 1 }))}">${esc(view.name)}</a>`];
+  segs.forEach((s, i) => crumbs.push(`<span class="sep">&gt;</span><a class="btn ghost" href="${esc(exUrl({ ...c, dir: segs.slice(0, i + 1).join("/"), q: "", pageNo: 1 }))}">${esc(s)}</a>`));
+  const pth = (name: string) => (c.dir ? `${c.dir}/${name}` : name);
+
+  let folders: { name: string }[] = [];
+  let files: ViewFile[] = [];
+  let hasNext = false;
+  let cut = false;
+  if (c.q) {
+    const r = await searchView(exploreQuery, view, c.at, c.q);
+    const key = (f: ViewFile) => (c.sort === "size" ? f.size : c.sort === "mtime" ? f.mtime : f.path.toLowerCase());
+    files = [...r.files].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0) * (c.desc ? -1 : 1));
+    cut = r.truncated;
+  } else {
+    const r = await pageDir(exploreQuery, view, c.at, c.dir, { sort: c.sort, desc: c.desc, offset: (c.pageNo - 1) * ITEMS_PER_PAGE, limit: ITEMS_PER_PAGE });
+    folders = r.folders;
+    files = r.files;
+    hasNext = r.hasNext;
+  }
+  const marks = await fileMarks(files);
+  const th = (label: string, key: SortKey | null, cls = "") => (key === null ? `<th class="${cls}">${label}</th>` : `<th class="${cls}"><a href="${esc(exUrl({ ...c, sort: key, desc: c.sort === key ? !c.desc : false, pageNo: 1 }))}">${label}${c.sort === key ? (c.desc ? " &#9660;" : " &#9650;") : ""}</a></th>`);
+  const ck = (kind: string, path: string) => `<td class="ck"><input type="checkbox" name="p" value="${esc(`${kind}:${path}`)}"></td>`;
+  const body =
+    folders.map((f) => `<tr data-row>${ck("d", pth(f.name))}<td class="ic">${ICON.folder}</td><td class="nm"><a href="${esc(exUrl({ ...c, dir: pth(f.name), q: "", pageNo: 1 }))}">${esc(f.name)}</a></td><td></td><td class="sz mut">--</td><td class="wh"></td></tr>`).join("") +
+    files.map((f) => `<tr data-row>${ck("f", f.path)}<td class="ic">${ICON.file}</td><td class="nm" title="${esc(f.path)}">${c.q ? `<a href="${esc(exUrl({ ...c, dir: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "", q: "", pageNo: 1 }))}">${esc(f.path)}</a>` : esc(f.name)}</td><td>${esc(fmtDate(f.mtime))}</td><td class="sz">${esc(sizeText(f.size))}</td><td class="wh">${whereBadge(marks.get(f))}</td></tr>`).join("");
+  const empty = folders.length + files.length === 0 ? `<div class="note mut">${c.q ? "Nothing found." : "Empty at this point in time."}</div>` : "";
+  const added = u.searchParams.get("added");
+  const note = added ? `<div class="note"><span class="w disk">${esc(added)} item(s) added to the restore selection</span></div>` : cut ? `<div class="note mut">Only the first ${MAX_SEARCH} results are shown; narrow the pattern.</div>` : "";
+  const table = `<form id="fsform" method="post" action="selection">${ctxHidden(c)}<div class="scroll"><table class="fs"><thead><tr><th class="ck"><input type="checkbox" id="selall" title="select all"></th><th class="ic"></th>${th("Name", "name")}${th("Modification Date", "mtime")}${th("Size", "size", "sz")}<th>Where</th></tr></thead><tbody>${body}</tbody></table>${empty}</div>
+<div class="act"><button class="btn" formaction="restore" formmethod="post" data-needs="some">Restore To</button><button class="btn" name="act" value="add" data-needs="some">Add to restore selection</button><button class="btn ghost" id="dbtn" formaction="details" formmethod="get" data-needs="one">Details</button></div></form>`;
+  const first = (c.pageNo - 1) * ITEMS_PER_PAGE + 1;
+  const pager = `<div class="pg"><a class="btn ghost" href="${esc(exUrl({ ...c, pageNo: 1 }))}" title="first">&#171;</a><a class="btn ghost" href="${esc(exUrl({ ...c, pageNo: Math.max(1, c.pageNo - 1) }))}" title="previous">&#8249;</a><form method="get" action="explore">${ctxHidden(c, ["page"])}Page <input type="text" name="page" value="${c.pageNo}" inputmode="numeric" size="3"></form><a class="btn ghost" href="${hasNext ? esc(exUrl({ ...c, pageNo: c.pageNo + 1 })) : "#"}"${hasNext ? "" : " disabled"} title="next">&#8250;</a><a class="btn ghost" href="${esc(exUrl(c))}" title="refresh">&#8635;</a><span class="sp"></span><span class="mut">${folders.length + files.length ? `${first}-${first + folders.length + files.length - 1}` : "0"} &middot; Items per page: ${ITEMS_PER_PAGE}</span></div>`;
+  return shell("Browse", "explore", nSel, `${bar}<div class="crumbs">${crumbs.join("")}</div>${note}${table}${pager}<div class="panel" id="panel"></div>`, view.name);
+}
+
+// ---- selection page
+
+async function selectionPage(session: string, msg = ""): Promise<string> {
+  const items = await selList(session);
+  const rows = items.map((i) => `<tr><td><input type="checkbox" name="id" value="${i.id}"></td><td>${esc(i.view)}</td><td>${esc(fmtDate(i.at))}</td><td>${i.kind === "d" ? "folder" : "file"}</td><td class="path">${esc(i.path)}</td></tr>`).join("");
+  const content = `<div class="box"><h1>Restore selection</h1>${msg ? `<p>${esc(msg)}</p>` : ""}${items.length === 0 ? `<p class="mut">Nothing selected. Select entries in a view and use "Add to restore selection".</p>` : `<form method="post" action="selection"><table><tr><th></th><th>View</th><th>As of (UTC)</th><th>Kind</th><th>Path</th></tr>${rows}</table><button class="btn ghost" name="act" value="remove">Remove selected</button> <button class="btn ghost" name="act" value="clear">Clear</button> <button class="btn" formaction="restore" formmethod="post" name="from" value="selection">Restore To</button></form>`}</div>`;
+  return shell("Restore selection", "selection", items.length, content);
+}
+
+// ---- details
+
+async function detailsHtml(view: View, at: number, kind: string, path: string): Promise<string> {
+  const when = `<p class="mut">As of ${esc(fmtDate(at))} UTC, view ${esc(view.name)}</p>`;
+  if (kind === "d") {
+    const src = await folderSources(exploreQuery, view, at, path);
+    const files = src.reduce((a, s) => a + s.files, 0);
+    const bytes = src.reduce((a, s) => a + s.bytes, 0);
+    return `<h2>${esc(path || view.name)}</h2>${when}<table><tr><th>Type</th><td>folder</td></tr><tr><th>Entries</th><td>${files} file(s) in the folder and below</td></tr><tr><th>Total size</th><td>${esc(sizeText(bytes))} (${bytes} bytes)</td></tr>${src.map((s) => `<tr><th>${esc(s.member.source === "p5" ? `P5 ${s.member.client}` : `set ${s.member.set}`)}</th><td>${s.files} file(s), ${esc(sizeText(s.bytes))}<br><code>${esc(s.memberPath || "/")}</code></td></tr>`).join("")}</table>`;
+  }
+  const f = await statFile(exploreQuery, view, at, path);
+  if (!f) return `<h2>${esc(path)}</h2>${when}<p class="mut">No such file at that point in time.</p>`;
+  const mk = (await fileMarks([f])).get(f);
+  const all = `<p><a href="./?q=${encodeURIComponent(f.name)}&under=${encodeURIComponent(f.source.kind === "p5" ? f.source.path.slice(0, f.source.path.lastIndexOf("/")) : "")}">All versions (search)</a></p>`;
+  if (f.source.kind === "set") {
+    const inner = await hitHtml(f.source.set, f.source.path);
+    return `<h2>${esc(f.path)}</h2>${when}${inner ?? ""}${all}`;
+  }
+  const p = f.source.path;
+  return `<h2>${esc(f.path)}</h2>${when}<table><tr><th>Source</th><td>P5 backup of client ${esc(f.source.client)} from ${esc(fmtDate(f.source.btime))} UTC</td></tr><tr><th>Original path</th><td class="path">${esc(p)}</td></tr><tr><th>Size</th><td>${esc(sizeText(f.size))} (${f.size} bytes)</td></tr><tr><th>Modified</th><td>${esc(fmtDate(f.mtime))}</td></tr><tr><th>Where</th><td>${whereBadge(mk)} <span class="mut">${esc(mk?.text ?? "")}</span></td></tr></table><p class="mut">Every version and where it lives:</p><pre>${esc(`${cfg.cliName} restore_options ${shq(p)}`)}</pre>${all}`;
+}
+
+async function detailsPage(u: URL): Promise<string> {
+  const c = ctxOf(u.searchParams);
+  const raw = u.searchParams.getAll("p")[0] ?? "";
+  if (!c || !/^[fd]:/.test(raw)) return shell("Details", "", 0, `<div class="box">Select one entry first.</div>`);
+  const at = c.at ?? Math.floor(Date.now() / 1000);
+  const html = await detailsHtml(c.view, at, raw[0], raw.slice(2));
+  if (u.searchParams.get("frag") === "1") return html;
+  return shell("Details", "explore", 0, `<div class="box">${html}<p><a class="btn ghost" href="${esc(exUrl(c))}">Back</a></p></div>`, c.view.name);
+}
+
+// ---- restore plan
+
+const destOk = (d: string): boolean => d.startsWith("/") && d.length > 1 && !/[\x00-\x1f]/.test(d) && !d.split("/").includes("..");
+
+interface PlanRow {
+  item: SelItem;
+  what: string;
+  size: number;
+  where: string;
+  codes: string[];
+  cmds: string[];
+}
+async function buildPlan(items: SelItem[], dest: string): Promise<{ rows: PlanRow[]; bytes: number; codes: string[] }> {
+  const to = dest === restoreRoot ? "" : ` --to ${shq(dest)}`;
+  const rows: PlanRow[] = [];
+  for (const item of items.slice(0, 200)) {
+    const view = views.find((v) => v.name === item.view);
+    if (!view) { rows.push({ item, what: "view no longer configured", size: 0, where: "", codes: [], cmds: [] }); continue; }
+    if (item.kind === "f") {
+      const f = await statFile(exploreQuery, view, item.at, item.path);
+      if (!f) { rows.push({ item, what: "not present at that point in time", size: 0, where: "", codes: [], cmds: [] }); continue; }
+      const m = (await fileMarks([f])).get(f);
+      let what: string;
+      let cmd: string;
+      if (f.source.kind === "set") {
+        const s = f.source;
+        what = `tar ${s.tarName} (${onDisk(s.tarPath) ? "on disk" : "not on disk, restore it from tape first"}), set ${s.set}`;
+        cmd = `${cfg.cliName} catalog_restore ${shq(s.path)} --set ${shq(s.set)}${to}`;
+      } else {
+        const s = f.source;
+        what = `P5 backup version of ${fmtDate(s.btime)} UTC, client ${s.client}`;
+        cmd = `${cfg.cliName} restore_version ${shq(s.path)} ${shq(`${f.mtime}-${f.size}`)}${s.client !== cfg.p5Client ? ` --client ${shq(s.client)}` : ""}${to}`;
+      }
+      rows.push({ item, what, size: f.size, where: m ? m.text : "", codes: m && (m.kind === "tape" || m.kind === "offline") ? m.codes : [], cmds: [cmd] });
+    } else {
+      const src = await folderSources(exploreQuery, view, item.at, item.path);
+      let looked = 0;
+      for (const s of src) {
+        if (s.files === 0) continue;
+        if (s.member.source === "p5") {
+          const mem = s.member;
+          rows.push({ item, what: `P5 backup (client ${mem.client}, state of ${fmtDate(s.p5At ?? 0)} UTC), ${s.files} file(s) below`, size: s.bytes, where: "P5 index; tapes: see restore_options", codes: [], cmds: [`${cfg.cliName} restore --at ${shq(stampS(s.p5At ?? 0))} ${shq(s.memberPath || "/")}${mem.client !== cfg.p5Client ? ` --client ${shq(mem.client)}` : ""}${to}`] });
+        } else {
+          const codes = new Set<string>();
+          const lines: string[] = [];
+          for (const t of s.tars ?? []) {
+            if (onDisk(t.path)) { lines.push(`${t.name}: ${t.files} file(s), on disk`); continue; }
+            if (looked++ < 10) {
+              const vs = (await tapeVersions(t.path)).versions.flatMap((v) => v.volumes);
+              vs.forEach((x) => codes.add(x.barcode || x.label));
+              lines.push(`${t.name}: ${t.files} file(s), on tape ${[...new Set(vs.map((x) => x.barcode || x.label))].join(", ") || "?"}`);
+            } else lines.push(`${t.name}: ${t.files} file(s), tape not looked up`);
+          }
+          rows.push({ item, what: `set ${s.member.set}, ${s.files} file(s) in ${s.tars?.length ?? 0} tar(s): ${lines.join("; ")}`, size: s.bytes, where: "", codes: [...codes], cmds: [`# no single command restores a folder from a tar set: restore each file with catalog_restore --set ${shq(s.member.set)} (see Details/search), or restore the tars above and extract`] });
+        }
+      }
+      if (!rows.some((r) => r.item === item)) rows.push({ item, what: "empty at that point in time", size: 0, where: "", codes: [], cmds: [] });
+    }
+  }
+  return { rows, bytes: rows.reduce((a, r) => a + r.size, 0), codes: [...new Set(rows.flatMap((r) => r.codes))] };
+}
+
+async function restorePage(sp: URLSearchParams, session: string): Promise<string> {
+  const nSel = await selCount(session);
+  const fromSel = sp.get("from") === "selection";
+  let items: SelItem[];
+  let carry: string;
+  let back = "explore";
+  if (fromSel) {
+    items = await selList(session);
+    carry = hid("from", "selection");
+    back = "selection";
+  } else {
+    const c = ctxOf(sp);
+    if (!c) return shell("Restore To", "", nSel, `<div class="box">No views configured.</div>`);
+    const at = c.at ?? Math.floor(Date.now() / 1000);
+    const vals = sp.getAll("p");
+    items = parseItems(vals, c.view.name, at);
+    carry = ctxHidden(c) + vals.map((v) => hid("p", v)).join("");
+    back = exUrl(c);
+  }
+  if (items.length === 0) return shell("Restore To", "", nSel, `<div class="box"><h1>Restore To</h1><p class="mut">Nothing selected.</p><a class="btn ghost" href="${esc(back)}">Back</a></div>`);
+  const dest = (sp.get("dest") ?? "").trim() || restoreRoot;
+  const form = `<form method="post" action="restore">${carry}<label>Destination folder (on the P5 host; default = the restore folder, never the original location)<br><input class="dest" type="text" name="dest" value="${esc(dest)}"></label> <button class="btn">Build plan</button> <a class="btn ghost" href="${esc(back)}">Back</a></form>`;
+  if (!destOk(dest)) return shell("Restore To", "", nSel, `<div class="box"><h1>Restore To</h1>${form}<p><span class="w off">refused</span> The destination must be an absolute folder, not <code>/</code>, without <code>..</code>. Restoring to the original location is not offered here.</p></div>`);
+  const plan = await buildPlan(items, dest);
+  const planned = plan.rows.filter((r) => r.cmds.length > 0);
+  const cmds = planned.flatMap((r) => r.cmds.map((cmd) => (cmd.startsWith("#") ? cmd : `${cmd}\n  # then, with the planId it printed:\n${cmd} --yes --plan <planId>`)));
+  const table = `<table><tr><th>Item</th><th>As of (UTC)</th><th>Source</th><th>Tapes needed</th><th class="sz">Size</th></tr>${plan.rows.map((r) => `<tr><td class="path">${r.item.kind === "d" ? "folder " : ""}${esc(r.item.path)}<div class="mut">${esc(r.item.view)}</div></td><td>${esc(fmtDate(r.item.at))}</td><td>${esc(r.what)}${r.where ? `<div class="mut">${esc(r.where)}</div>` : ""}</td><td>${r.codes.length ? esc(r.codes.join(", ")) : '<span class="mut">none</span>'}</td><td class="sz">${esc(sizeText(r.size))}</td></tr>`).join("")}</table>`;
+  return shell("Restore To", fromSel ? "selection" : "explore", nSel, `<div class="box"><h1>Restore plan</h1>${form}<p><b>${plan.rows.length}</b> item(s), <b>${esc(sizeText(plan.bytes))}</b>, tapes needed: ${plan.codes.length ? esc(plan.codes.join(", ")) : "none"}. Destination: <code>${esc(dest)}</code>${dest === restoreRoot ? ' <span class="mut">(configured restore folder; the CLI creates a stamped subfolder)</span>' : ""}</p>${table}<h2>Run it (nothing is executed by this page)</h2><p class="mut">Restores stay confirm-gated. Run the first command of each pair on the operator machine: it only prints the plan with its planId (host, destination, source, bytes, free space, conflicts). Then repeat it with <code>--yes --plan &lt;planId&gt;</code>.</p><pre>${esc(cmds.length ? cmds.join("\n\n") : "# nothing to restore")}</pre><p class="mut">${esc(planNote)}</p></div>`);
+}
+
+async function selectionPost(f: URLSearchParams, session: string): Promise<{ location?: string; body?: string }> {
+  await selTable();
+  const act = f.get("act") ?? "";
+  if (act === "add") {
+    const c = ctxOf(f);
+    if (!c) return { body: await selectionPage(session) };
+    const at = c.at ?? Math.floor(Date.now() / 1000);
+    const items = parseItems(f.getAll("p"), c.view.name, at);
+    for (const i of items) await pool.query("INSERT INTO restore_selection(session,view,at,path,path_h,kind,added) VALUES (?,?,?,?,UNHEX(LEFT(SHA2(?,256),32)),?,NOW()) ON DUPLICATE KEY UPDATE added=NOW()", [session, i.view, i.at, i.path, i.path, i.kind]);
+    return { location: `${exUrl(c)}&added=${items.length}` };
+  }
+  if (act === "remove") {
+    const ids = f.getAll("id").map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (ids.length) await pool.query("DELETE FROM restore_selection WHERE session=? AND id IN (?)", [session, ids]);
+    return { location: "selection" };
+  }
+  if (act === "clear") {
+    await pool.query("DELETE FROM restore_selection WHERE session=?", [session]);
+    return { location: "selection" };
+  }
+  return { location: "selection" };
+}
+
 
 // ---------------------------------------------------------------- server
 
@@ -688,7 +969,7 @@ async function explorePage(u: URL): Promise<string> {
 const isHttps = (req: IncomingMessage): boolean => !!(req.socket as TLSSocket | undefined)?.encrypted || req.headers["x-forwarded-proto"] === "https";
 
 function send(res: ServerResponse, code: number, body: string, headers: Record<string, string> = {}) {
-  res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", "referrer-policy": "no-referrer", ...headers });
+  res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'", "referrer-policy": "no-referrer", ...headers });
   res.end(body);
 }
 
@@ -711,9 +992,20 @@ createServer(async (req, res) => {
     }
     if (route === "/logout") return send(res, 303, "", { location: "login", "set-cookie": `${COOKIE}=; HttpOnly;${isHttps(req) ? " Secure;" : ""} SameSite=Lax; Max-Age=0` });
     if (!hasSession(req)) return send(res, 303, "", { location: `login?next=${encodeURIComponent(safeNext(u.pathname.slice(1) + u.search))}` });
-    if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, page("Method", "<div class=card>Read-only.</div>"), { allow: "GET, HEAD" });
+    if (req.method === "POST" && (route === "/selection" || route === "/restore")) {
+      const f = await readForm(req, 1 << 20);
+      const session = sessionKey(req);
+      if (route === "/restore") return send(res, 200, await restorePage(f, session));
+      const r = await selectionPost(f, session);
+      return r.location ? send(res, 303, "", { location: r.location }) : send(res, 200, r.body ?? "");
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, page("Method", "<div class=card>Not allowed.</div>"), { allow: "GET, HEAD" });
+    if (route === "/explore.js") return send(res, 200, EXPLORE_JS, { "content-type": "text/javascript; charset=utf-8" });
     if (route === "/") return send(res, 200, await searchPage(u));
-    if (route === "/explore") return send(res, 200, await explorePage(u));
+    if (route === "/explore") return send(res, 200, await explorePage(u, sessionKey(req)));
+    if (route === "/selection") return send(res, 200, await selectionPage(sessionKey(req)));
+    if (route === "/restore") return send(res, 200, await restorePage(u.searchParams, sessionKey(req)));
+    if (route === "/details") return send(res, 200, await detailsPage(u));
     if (route === "/hit") return send(res, 200, await hitPage(u));
     if (route === "/sets") return send(res, 200, await setsPage());
     if (route === "/set" || route === "/browse") return send(res, 200, await browsePage(u));
