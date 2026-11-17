@@ -18,6 +18,7 @@ import type { ArchiwareConfig } from "./config.js";
 import { configDir } from "./p5db.js";
 import { notApplicable } from "./containerops.js";
 import { listCopyState, retentionScript, staleWarning, timeStamp, type CopyInfo } from "./configbackup.js";
+import { SH_DB_BACKUP_LOOP, SH_SNAPSHOT } from "./sqlitesafe.js";
 import { hostCommand, nsdchat, P5Error, shellQuote } from "./transport.js";
 
 export const DR_KEEP = 7;
@@ -159,32 +160,29 @@ export function genScript(o: { src: string; composeDir: string; root: string; st
     `MAXKB=${o.maxMb * 1024}`,
     'D="$ROOT/$STAMP"; T0=$(date +%s)',
     'fail() { echo "p5_dr_kit FAILED: $1" >&2; touch "$D/FAILED"; exit 1; }',
-    'mkdir -p "$D/config-small/db" "$D/config-small/files" "$D/compose" || exit 1',
+    'mkdir -p "$D/config-small/db" "$D/config-small/files" "$D/compose" "$D/tmp" || exit 1',
+    SH_SNAPSHOT,
+    'TMPD="$D/tmp"',
     `find "$SRC" \\( ${prune} \\) -prune -o -type f -print | while IFS= read -r f; do if [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ]; then echo "S \${f#$SRC/}"; else echo "F \${f#$SRC/}"; fi; done > "$D/list.txt"`,
     "grep '^F ' \"$D/list.txt\" | cut -c3- | grep -Ev '\\.(lock|tmp)$|-(wal|shm|journal)$' > \"$D/files.txt\"",
     `TOT=$(cd "$SRC" && xargs -d '\\n' -r du -k < "$D/files.txt" 2>/dev/null | awk '{s+=$1} END {print s+0}')`,
     '[ "$TOT" -le "$MAXKB" ] || fail "config files outside index/joblog/ltfsindex are $((TOT/1024)) MB (limit $((MAXKB/1024)) MB): something big slipped in"',
-    ': > "$D/dbs.tsv"; BAD=0',
     'grep "^S " "$D/list.txt" | cut -c3- > "$D/dblist.txt"',
-    'while IFS= read -r rel; do',
-    '  mkdir -p "$D/config-small/db/$(dirname "$rel")"',
-    '  sqlite3 -cmd ".timeout 60000" "$SRC/$rel" ".backup \\"$D/config-small/db/$rel\\"" || fail "backup of $rel"',
-    '  r=$(sqlite3 "$D/config-small/db/$rel" "PRAGMA integrity_check;" | head -n 1)',
-    '  [ "$r" = "ok" ] || BAD=1',
-    '  printf "%s\\t%s\\t%s\\n" "$rel" "$(stat -c %s "$D/config-small/db/$rel")" "$r" >> "$D/dbs.tsv"',
-    'done < "$D/dblist.txt"',
+    // SH_DB_BACKUP_LOOP writes into $D/db; here the destination is config-small/db
+    SH_DB_BACKUP_LOOP.replace('"$D/db/', '"$D/config-small/db/'),
     '[ "$(du -sk "$D/config-small/db" | cut -f1)" -le "$MAXKB" ] || fail "database copies exceed the size limit"',
+    '[ -s "$D/dbs.tsv" ] || [ ! -s "$D/dblist.txt" ] || fail "no SQLite database copied (empty dbs.tsv): nothing was verified"',
     '[ "$BAD" = 0 ] || fail "integrity_check not ok on a copy (see dbs.tsv)"',
     'if [ -s "$D/files.txt" ]; then tar -C "$SRC" -cf - -T "$D/files.txt" | tar -C "$D/config-small/files" -xf - || fail "copy of config files"; fi',
     `for f in ${o.composeFiles.map(shellQuote).join(" ")}; do cp -p "$CDIR/$f" "$D/compose/" || fail "copy compose file $f"; done`,
     'DUR=$(( $(date +%s) - T0 ))',
     'printf "%s" "$HEAD" > "$D/manifest.json"',
     'printf \'"durationSeconds":%s,"databases":[\' "$DUR" >> "$D/manifest.json"',
-    'awk -F"\\t" \'{printf "%s{\\"path\\":\\"%s\\",\\"bytes\\":%s,\\"integrity\\":\\"%s\\"}", (NR>1?",":""), $1,$2,$3}\' "$D/dbs.tsv" >> "$D/manifest.json"',
+    'awk -F"\\t" \'{printf "%s{\\"path\\":\\"%s\\",\\"bytes\\":%s,\\"integrity\\":\\"%s\\",\\"attempts\\":%s}", (NR>1?",":""), $1,$2,$3,$4}\' "$D/dbs.tsv" >> "$D/manifest.json"',
     'printf \'],"configFiles":[\' >> "$D/manifest.json"',
     'awk \'{printf "%s\\"%s\\"", (NR>1?",":""), $0}\' "$D/files.txt" >> "$D/manifest.json"',
     'printf "]}\\n" >> "$D/manifest.json"',
-    'rm -f "$D/list.txt" "$D/dblist.txt" "$D/dbs.tsv" "$D/files.txt"',
+    'rm -rf "${TMPD:?}"; rm -f "$D/list.txt" "$D/dblist.txt" "$D/dbs.tsv" "$D/files.txt"',
     'tar -C "$D" -czf "$D/kit-small.tar.gz" config-small compose manifest.json || fail "kit-small"',
     '( cd "$D" && find . -type f ! -name SHA256SUMS ! -name VERIFIED ! -name FAILED -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c --quiet SHA256SUMS ) || fail "SHA256SUMS verify"',
     'date +%s > "$D/VERIFIED"',
@@ -311,7 +309,7 @@ export async function p5DrKit(cfg: ArchiwareConfig, opts: { confirm: boolean; st
     return {
       confirmationRequired: true as const,
       plan: [
-        `config-small: ${files.filter((f) => f.kind === "S").length} SQLite database(s) via sqlite3 .backup + integrity_check, ${files.filter((f) => f.kind === "F").length} plain config file(s); index/, joblog/, ltfsindex/ excluded`,
+        `config-small: ${files.filter((f) => f.kind === "S").length} SQLite database(s) copied without opening the live files with SQLite (cp of db + -wal into a private temp dir, integrity_check up to 3 attempts, then .backup from the copy), ${files.filter((f) => f.kind === "F").length} plain config file(s); index/, joblog/, ltfsindex/ excluded`,
         `compose: ${cfiles.join(", ")} from composeDir`,
         takeImage ? `image: docker save ${img.name} | gzip (id ${imageShort(img.id)} differs from last saved ${last.image ? imageShort(last.image) : "none"})` : `image: skipped, id ${imageShort(img.id)} already saved`,
         version === "?" ? "program: skipped, P5 version unknown (P5 not answering)" : takeProgram ? `program: tar of ${programDir(cfg)} without config/, logs, temp (version ${version} differs from last saved ${last.program ?? "none"})` : `program: skipped, version ${version} already saved`,
