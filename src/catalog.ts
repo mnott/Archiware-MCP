@@ -18,6 +18,7 @@ import { launch, nsdchat, P5Error, shellQuote } from "./transport.js";
 import { getOrFetch, SCHEMA_P5_CACHE, type CacheStore } from "./cache.js";
 import { restoreOptions, restoreVersion } from "./libops.js";
 import { beginGuard, destOf, finishGuard } from "./restoreguard.js";
+import { rebuildP5Presence, rebuildSetPresence, SCHEMA_PRESENCE } from "./presence.js";
 import { parentPathSql, pathHashSql, SCHEMA_INDEX, SCHEMA_MIGRATIONS } from "./indexschema.js";
 
 export type Progress = (msg: string) => void;
@@ -161,6 +162,7 @@ export const SCHEMA: string[] = [
   CONSTRAINT fk_entries_tar FOREIGN KEY (tar_id) REFERENCES tars (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   ...SCHEMA_INDEX,
+  ...SCHEMA_PRESENCE,
 ];
 
 /** Add the columns/indexes of SCHEMA_MIGRATIONS that an older database lacks; returns what was added. */
@@ -201,6 +203,35 @@ export async function backfillDirs(cfg: ArchiwareConfig): Promise<{ entries: num
     if (left === 0) break;
   }
   return { entries, dirs };
+}
+
+/**
+ * Rebuild dir_presence (the folder index of the restore browser) for one P5 client, one set, or all of them (default).
+ * Safe to repeat; the rows of a source are replaced.
+ */
+export async function catalogPresenceRebuild(cfg: ArchiwareConfig, opts: { client?: string; set?: string; all?: boolean } = {}, progress: Progress = noProgress) {
+  const T = 6 * 3600_000;
+  const run = (s: string) => sql(cfg, s, T);
+  for (const s of SCHEMA_PRESENCE) await sql(cfg, s);
+  const done: { source: string; seconds: number; rows: number }[] = [];
+  const one = async (source: string, fn: () => Promise<void>) => {
+    const t0 = Date.now();
+    progress(`dir_presence ${source}`);
+    await fn();
+    const rows = Number((await sql(cfg, `SELECT COUNT(*) FROM dir_presence WHERE src=${q(source)}`))[0]?.[0] ?? 0);
+    done.push({ source, seconds: Math.round((Date.now() - t0) / 1000), rows });
+  };
+  const all = !opts.client && !opts.set;
+  if (opts.client || all) {
+    const clients = opts.client ? [opts.client] : (await sql(cfg, "SELECT DISTINCT client FROM p5_files")).map((r) => r[0]);
+    for (const cl of clients) await one(`p5:${cl}`, () => rebuildP5Presence(run, cl));
+  }
+  if (opts.set || all) {
+    const sets = (await sql(cfg, opts.set ? `SELECT id FROM sets WHERE name=${q(opts.set)}` : "SELECT id FROM sets")).map((r) => Number(r[0]));
+    if (opts.set && sets.length === 0) throw new P5Error(`unknown set "${opts.set}"`);
+    for (const id of sets) await one(`set:${id}`, () => rebuildSetPresence(run, id));
+  }
+  return { rebuilt: done, note: "dir_presence tells the restore browser which folders hold files at a time; rebuilt automatically at the end of index_sync (--wait) and catalog_import_macpack" };
 }
 
 /** Create the schema idempotently; returns the tables with column lists. */

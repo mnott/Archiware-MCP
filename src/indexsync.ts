@@ -18,7 +18,7 @@
 
 import type { ArchiwareConfig } from "./config.js";
 import { backupIndexDb, configDir } from "./p5db.js";
-import { CATALOG_DB, q, runRemote, runScript, sql } from "./catalog.js";
+import { CATALOG_DB, catalogPresenceRebuild, q, runRemote, runScript, sql } from "./catalog.js";
 import { parentPathSql, pathHashSql, SCHEMA_INDEX } from "./indexschema.js";
 import { P5Error, shellQuote } from "./transport.js";
 
@@ -282,7 +282,7 @@ export async function indexSync(cfg: ArchiwareConfig, opts: IndexSyncOpts = {}, 
     const args = [cfg.catalogDbCnf, cfg.catalogMysqlContainer, client, backupIndexDb(cfg, client, "files"), String(st.lastId), String(st.lastBtime), opts.noDtime ? "0" : "1", String(opts.flushRows ?? FLUSH_ROWS), `${SYNC_DIR}/${client}.info`, opts.tmpDir ?? `${SYNC_DIR}/tmp`];
     if (!opts.wait) {
       const r = await runScript(cfg, DETACH, [RUNNER, client, ...args]);
-      out.push({ client, detached: true, state: r.stdout.trim(), log: `${SYNC_DIR}/${client}.log`, pidFile: `${SYNC_DIR}/${client}.pid`, resumeFromId: st.lastId, note: "returns at once; follow with index_sync --status (or index_status)" });
+      out.push({ client, detached: true, state: r.stdout.trim(), log: `${SYNC_DIR}/${client}.log`, pidFile: `${SYNC_DIR}/${client}.pid`, resumeFromId: st.lastId, note: "returns at once; follow with index_sync --status (or index_status); when it has finished run catalog_presence_rebuild --client ${client}" });
       continue;
     }
     await runRemote(cfg, `mkdir -p ${SYNC_DIR}`);
@@ -295,6 +295,8 @@ export async function indexSync(cfg: ArchiwareConfig, opts: IndexSyncOpts = {}, 
       },
     });
     if (r.rc !== 0) throw new P5Error(`index_sync ${client} failed (exit ${r.rc}): ${r.stderr.split("\n")[0]} ${log.split("\n").filter((l) => /FAIL|rror/.test(l)).join("; ")}`);
+    progress("rebuilding folder presence");
+    await catalogPresenceRebuild(cfg, { client }, progress);
     const rate = rateFromLog(log);
     const after = (await readState(cfg, client))[0];
     out.push({ client, mode: opts.full || st.lastId === 0 ? "full" : "incremental", rowsRead: rate.rows, seconds: rate.seconds, rowsPerSec: rate.rowsPerSec, lastId: after.lastId, lastBtime: after.lastBtime });

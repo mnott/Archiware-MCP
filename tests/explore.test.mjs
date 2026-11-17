@@ -74,13 +74,14 @@ const D = (s) => `${s}:00`.replace("T", " ");
 
 test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipMsg }, async (t) => {
   // environment problems (no tsc, no build, no server) skip; only the assertions below may fail
-  let out, ex, SCHEMA, srv;
+  let out, ex, SCHEMA, srv, rp;
   try {
     out = mkdtempSync(join(tmpdir(), "awx-js-"));
     const tsc = spawnSync("npx", ["tsc", join(root, "web/src/explore.ts"), "--outDir", out, "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck"], { encoding: "utf8", cwd: root });
     if (tsc.status !== 0) throw new Error(`cannot compile web/src/explore.ts: ${(tsc.stdout + tsc.stderr).slice(-400)}`);
     ex = await import(pathToFileURL(join(out, "explore.js")).href);
     ({ SCHEMA } = await import(pathToFileURL(join(root, "dist/catalog.js")).href));
+    rp = await import(pathToFileURL(join(root, "dist/presence.js")).href);
     srv = await startMysqld("archive_catalog");
   } catch (e) {
     if (out) rmSync(out, { recursive: true, force: true });
@@ -111,6 +112,7 @@ test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipM
     };
     await chain("/Volumes/Data/p", "/");
     await chain("/Volumes/Data/gone", "/");
+    await chain("/Volumes/Data/late/deep", "/");
     for (const d of ["Data/a", "Data/b", "Data/c"]) await chain(d, "");
     const names = new Map();
     const nm = async (n) => {
@@ -127,6 +129,8 @@ test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipM
     await p5("/Volumes/Data/p", "old.txt", "2026-01-02T03:00:00", "2026-01-10T03:00:00", 50);
     await p5("/Volumes/Data", "shared.txt", "2026-01-02T03:00:00", null, 1);
     await p5("/Volumes/Data/gone", "deadfile.txt", "2026-01-02T03:00:00", "2026-01-04T03:00:00", 7);
+    // folder visible only between 01-05 and 01-08 (a file two levels below): hidden before its first file and after it ended
+    await p5("/Volumes/Data/late/deep", "tmp.txt", "2026-01-05T03:00:00", "2026-01-08T03:00:00", 9);
     await query("INSERT INTO sets(name, source_root, pack_root, status) VALUES ('data-mac','macpack:data-mac','/srv/out','packed')");
     const sid = Number((await query("SELECT id FROM sets"))[0].id);
     const tar = async (name, kind, at, sup) => {
@@ -160,27 +164,42 @@ test("explore: as-of listing over a P5 client and a mac-pack set", { skip: skipM
       return { folders: l.folders.map((f) => f.name), files: l.files.map((f) => `${f.name}:${f.size}:${f.source.kind}`) };
     };
 
-    // prefix mapping: both members appear under Data/...
-    assert.deepEqual((await ls("2026-01-03T00:00:00", "")).folders, ["Data"]);
+    const asOfChecks = async () => {
+      // prefix mapping: both members appear under Data/...
+      assert.deepEqual((await ls("2026-01-03T00:00:00", "")).folders, ["Data"]);
 
-    // as of 2026-01-03: base only for the set; the P5 version of shared.txt (01-02) is newer than the set's (01-01)
-    assert.deepEqual(await ls("2026-01-03T00:00:00", "Data"), { folders: ["a", "b", "gone", "p"], files: ["shared.txt:1:p5"] });
-    assert.deepEqual(await ls("2026-01-03T00:00:00", "Data/a"), { folders: [], files: ["x.txt:10:set", "y.txt:20:set"] });
-    assert.deepEqual((await ls("2026-01-03T00:00:00", "Data/b")).files, ["z.txt:30:set"]);
-    assert.deepEqual((await ls("2026-01-03T00:00:00", "Data/gone")).files, ["deadfile.txt:7:p5"]);
+      // as of 2026-01-03: base only for the set; the P5 version of shared.txt (01-02) is newer than the set's (01-01)
+      assert.deepEqual(await ls("2026-01-03T00:00:00", "Data"), { folders: ["a", "b", "gone", "p"], files: ["shared.txt:1:p5"] });
+      assert.deepEqual(await ls("2026-01-03T00:00:00", "Data/a"), { folders: [], files: ["x.txt:10:set", "y.txt:20:set"] });
+      assert.deepEqual((await ls("2026-01-03T00:00:00", "Data/b")).files, ["z.txt:30:set"]);
+      assert.deepEqual((await ls("2026-01-03T00:00:00", "Data/gone")).files, ["deadfile.txt:7:p5"]);
 
-    // as of 2026-01-06: diff1 changed x.txt and deleted z.txt (folder b has no visible file: gone from the listing); deadfile ended 01-04
-    assert.deepEqual(await ls("2026-01-06T00:00:00", "Data"), { folders: ["a", "p"], files: ["shared.txt:1:p5"] });
-    assert.deepEqual((await ls("2026-01-06T00:00:00", "Data/a")).files, ["x.txt:11:set", "y.txt:20:set"]);
-    assert.deepEqual((await ls("2026-01-06T00:00:00", "Data/p")).files, ["old.txt:50:p5", "report.txt:100:p5"]);
+      // as of 2026-01-06: diff1 changed x.txt and deleted z.txt (folder b has no visible file: gone from the listing); deadfile ended 01-04
+      assert.deepEqual(await ls("2026-01-06T00:00:00", "Data"), { folders: ["a", "late", "p"], files: ["shared.txt:1:p5"] });
+      assert.deepEqual((await ls("2026-01-06T00:00:00", "Data/a")).files, ["x.txt:11:set", "y.txt:20:set"]);
+      assert.deepEqual((await ls("2026-01-06T00:00:00", "Data/p")).files, ["old.txt:50:p5", "report.txt:100:p5"]);
 
-    // as of 2026-01-09: diff2 supersedes diff1
-    assert.deepEqual((await ls("2026-01-09T00:00:00", "Data/a")).files, ["x.txt:12:set", "y.txt:20:set"]);
+      // as of 2026-01-09: diff2 supersedes diff1
+      assert.deepEqual((await ls("2026-01-09T00:00:00", "Data/a")).files, ["x.txt:12:set", "y.txt:20:set"]);
 
-    // latest: rebase base2; old.txt ended, z.txt gone, c appears, set copy of shared.txt (02-01) is newer than the P5 one
-    assert.deepEqual(await ls(null, "Data"), { folders: ["a", "c", "p"], files: ["shared.txt:3:set"] });
-    assert.deepEqual((await ls(null, "Data/p")).files, ["report.txt:100:p5"]);
-    assert.deepEqual((await ls(null, "Data/c")).files, ["new.txt:5:set"]);
+      // latest: rebase base2; old.txt ended, z.txt gone, c appears, set copy of shared.txt (02-01) is newer than the P5 one
+      assert.deepEqual(await ls(null, "Data"), { folders: ["a", "c", "p"], files: ["shared.txt:3:set"] });
+      assert.deepEqual((await ls(null, "Data/p")).files, ["report.txt:100:p5"]);
+      assert.deepEqual((await ls(null, "Data/c")).files, ["new.txt:5:set"]);
+
+    };
+    await asOfChecks(); // no dir_presence yet: the subtree scan
+    const sets = await query("SELECT COUNT(*) c FROM dir_presence");
+    assert.equal(sets[0].c, "0");
+    const run = async (stmt) => { const r = await query(stmt); return r.map((o) => Object.values(o)); };
+    await rp.rebuildP5Presence(run, "client1");
+    await rp.rebuildSetPresence(run, sid);
+    assert.ok(Number((await query("SELECT COUNT(*) c FROM dir_presence"))[0].c) > 0);
+    await asOfChecks(); // the same answers from dir_presence
+    // roll-up: the ancestors of late/deep carry its interval
+    const pr = await query("SELECT first_at, last_at FROM dir_presence WHERE src='p5:client1' AND dir_id=?", [dirs.get("/Volumes/Data/late")]);
+    assert.equal(pr.length, 1);
+    assert.equal(Number(pr[0].last_at) - Number(pr[0].first_at), 3 * 86400);
 
     // listing carries the source needed for the location marker and the link
     const l = await ex.listDir(query, view, null, "Data/a");

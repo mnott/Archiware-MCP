@@ -97,6 +97,7 @@ Commands:
   library_step <session> [--yes]                  execute exactly one next step (human steps are verified)
   library_status <session> / library_abort <session>
   library_reconcile [--yes]                       compare P5 volume locations with mtx, cleaningSlot, plan events (--yes fixes cleaningSlot in the config)
+  catalog_presence_rebuild [--client X | --set NAME | --all]   (re)build the folder index of the restore browser (dir_presence) from the file index; run once for existing data
   catalog_init           create the file catalogue schema (MySQL archive_catalog) idempotently
   pack <source dir> --set NAME [--max 50G] [--into <pack root>] [--replan] [--detach]   cut a folder into tars and catalogue every file (plan without --yes; --yes writes, resumable; --detach runs it on the host)
   pack_status --set NAME   detached pack: tars done/total, bytes, current tar, rate, ETA, log tail
@@ -597,6 +598,9 @@ async function main() {
       break;
     case "notify_test":
       printResult("notify_test", await gov.notifyTest(cfg, yes), json);
+      break;
+    case "catalog_presence_rebuild":
+      printResult("catalog_presence_rebuild", await cat.catalogPresenceRebuild(cfg, { client: values.get("client"), set: values.get("set") }, cliProgress), json);
       break;
     case "catalog_init":
       printResult("catalog_init", await cat.catalogInit(cfg), json);

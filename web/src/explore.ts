@@ -101,8 +101,17 @@ async function setId(query: Query, set: string): Promise<number | null> {
 export async function backupPoints(query: Query, view: View): Promise<number[]> {
   const all = new Set<number>();
   for (const m of view.members) {
-    if (m.source === "p5") for (const r of await query("SELECT DISTINCT btime FROM p5_files WHERE client=? ORDER BY btime DESC LIMIT 300", [m.client])) all.add(num(r.btime));
-    else for (const r of await query("SELECT DISTINCT UNIX_TIMESTAMP(t.packed_at) AS bt FROM tars t JOIN sets s ON s.id=t.set_id WHERE s.name=? AND t.packed_at IS NOT NULL ORDER BY bt DESC LIMIT 300", [m.set])) all.add(num(r.bt));
+    // skip scan: MariaDB has no loose index scan (and a recursive CTE with a correlated step is planned as a scan of the whole client),
+    // so step through ix_p5_files_bt (client, btime) with one MAX seek per distinct btime, at most 300 steps
+    if (m.source === "p5") {
+      let cur: number | null = null;
+      for (let i = 0; i < 300; i++) {
+        const r = cur === null ? await query("SELECT MAX(btime) AS bt FROM p5_files WHERE client=?", [m.client]) : await query("SELECT MAX(btime) AS bt FROM p5_files WHERE client=? AND btime<?", [m.client, cur]);
+        if (!r.length || r[0].bt === null || r[0].bt === undefined) break;
+        cur = num(r[0].bt);
+        all.add(cur);
+      }
+    } else for (const r of await query("SELECT DISTINCT UNIX_TIMESTAMP(t.packed_at) AS bt FROM tars t JOIN sets s ON s.id=t.set_id WHERE s.name=? AND t.packed_at IS NOT NULL ORDER BY bt DESC LIMIT 300", [m.set])) all.add(num(r.bt));
   }
   return [...all].sort((a, b) => b - a);
 }
@@ -150,6 +159,14 @@ async function memberFolders(query: Query, m: Member, mdir: number, at: number, 
   const direct = m.source === "p5"
     ? (ids: number[]) => query(`SELECT c.id FROM dirs c WHERE c.id IN (${marks(ids.length)}) AND EXISTS (SELECT 1 FROM p5_files f WHERE f.client=? AND f.dir_id=c.id AND ${P5_VIS("f")})`, [...ids, m.client, at, at])
     : (ids: number[]) => query(`SELECT c.id FROM dirs c WHERE c.id IN (${marks(ids.length)}) AND EXISTS (SELECT 1 FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.set_id=? AND e.dir_id=c.id AND ${SET_WINNER})`, [...ids, sid, at, at, at, at]);
+  // folder presence table (dir_presence): one indexed lookup; no rows for this member = not built yet, fall back to the subtree scan
+  const src = m.source === "p5" ? `p5:${m.client}` : `set:${sid}`;
+  let presence = false;
+  try {
+    presence = (await query("SELECT 1 AS x FROM dir_presence WHERE src=? LIMIT 1", [src])).length > 0;
+  } catch {
+    presence = false;
+  }
   const below = (ids: number[]) => {
     const range = `d.path>=c.path AND d.path<CONCAT(c.path,'0') AND (d.path=c.path OR d.path LIKE CONCAT(REPLACE(REPLACE(REPLACE(c.path,'\\\\','\\\\\\\\'),'%','\\\\%'),'_','\\\\_'),'/%'))`;
     return m.source === "p5"
@@ -160,9 +177,13 @@ async function memberFolders(query: Query, m: Member, mdir: number, at: number, 
   for (let i = 0; i < kids.length && out.length < limit; i += CHUNK) {
     const chunk = kids.slice(i, i + CHUNK);
     const ids = chunk.map((k) => k.id);
-    const have = new Set((await direct(ids)).map((r) => num(r.id)));
-    const rest = ids.filter((id) => !have.has(id));
-    if (rest.length) for (const r of await below(rest)) have.add(num(r.id));
+    let have: Set<number>;
+    if (presence) have = new Set((await query(`SELECT dir_id FROM dir_presence WHERE src=? AND dir_id IN (${marks(ids.length)}) AND first_at<=? AND (last_at IS NULL OR last_at>?)`, [src, ...ids, at, at])).map((r) => num(r.dir_id)));
+    else {
+      have = new Set((await direct(ids)).map((r) => num(r.id)));
+      const rest = ids.filter((id) => !have.has(id));
+      if (rest.length) for (const r of await below(rest)) have.add(num(r.id));
+    }
     for (const k of chunk) if (have.has(k.id)) out.push(k.name);
   }
   return out;
