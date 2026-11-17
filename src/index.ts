@@ -888,7 +888,7 @@ server.registerTool(
 server.registerTool(
   "run_tasks_once_cleanup",
   {
-    description: "Deletes a temporary plan created by run_tasks_once (only plans named mcp-once-*, refused while one of its jobs is running or pending). Requires confirm:true.",
+    description: "Deletes a temporary plan created by run_tasks_once (only plans named mcp-once-*). Refused only while one of its jobs is running or pending; scheduled jobs of the parked event are stopped first and listed in the result as stoppedScheduled. Requires confirm:true.",
     inputSchema: { plan: z.string().describe("Temporary plan id"), confirm: confirmField },
   },
   async ({ plan, confirm }) => {
