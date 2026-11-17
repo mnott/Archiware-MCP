@@ -253,6 +253,17 @@ CREATE TABLE IF NOT EXISTS archive_catalog.p5_cache (
   v LONGTEXT NULL,
   fetched_at DATETIME NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS archive_catalog.restore_selection (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  session VARCHAR(64) NOT NULL,
+  view VARCHAR(190) NOT NULL,
+  at BIGINT NOT NULL,
+  path TEXT NOT NULL,
+  path_h BINARY(16) NOT NULL,
+  kind CHAR(1) NOT NULL,
+  added DATETIME NOT NULL,
+  UNIQUE KEY uq_sel (session, view, at, path_h)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 CREATE USER IF NOT EXISTS 'catalog'@'%' IDENTIFIED BY '$C';
 ALTER USER 'catalog'@'%' IDENTIFIED BY '$C';
 GRANT ALL PRIVILEGES ON archive_catalog.* TO 'catalog'@'%';
@@ -260,6 +271,7 @@ CREATE USER IF NOT EXISTS 'catalog_ro'@'%' IDENTIFIED BY '$O';
 ALTER USER 'catalog_ro'@'%' IDENTIFIED BY '$O';
 GRANT SELECT ON archive_catalog.* TO 'catalog_ro'@'%';
 GRANT INSERT, UPDATE ON archive_catalog.p5_cache TO 'catalog_ro'@'%';
+GRANT INSERT, UPDATE, DELETE ON archive_catalog.restore_selection TO 'catalog_ro'@'%';
 FLUSH PRIVILEGES;
 SQL
 `;

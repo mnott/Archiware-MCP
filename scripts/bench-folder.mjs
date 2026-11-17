@@ -76,6 +76,10 @@ try {
   const half = Math.floor(N / 2);
   await query(`INSERT /*+ SET_VAR(cte_max_recursion_depth=10000000) */ INTO entries(set_id,tar_id,path,basename,size,mtime,dir_id,deleted) WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<${half}) SELECT ${sid},${tid},CONCAT('Data/d0/f',i),CONCAT('f',i),i,FROM_UNIXTIME(1767225600),(SELECT id FROM dirs WHERE path='Data/d0'),0 FROM s`);
   await query(`INSERT /*+ SET_VAR(cte_max_recursion_depth=10000000) */ INTO entries(set_id,tar_id,path,basename,size,mtime,dir_id,deleted) WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<${N - half}) SELECT ${sid},${tid},CONCAT('Data/d',1+MOD(i,2000),'/g',i),CONCAT('g',i),i,FROM_UNIXTIME(1767225600),(SELECT id FROM dirs WHERE path=CONCAT('Data/d',1+MOD(i,2000))),0 FROM s`);
+  // one folder of exactly 100k entries (the restore browser must show its first page in under 1 s)
+  await query("INSERT INTO dirs(path,h,parent_id) VALUES ('Data/big', UNHEX(LEFT(SHA2('Data/big',256),32)), (SELECT id FROM (SELECT id FROM dirs WHERE path='Data') x))");
+  await query(`INSERT /*+ SET_VAR(cte_max_recursion_depth=10000000) */ INTO entries(set_id,tar_id,path,basename,size,mtime,dir_id,deleted) WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<100000) SELECT ${sid},${tid},CONCAT('Data/big/h',i),CONCAT('h',i),i,FROM_UNIXTIME(1767225600),(SELECT id FROM dirs WHERE path='Data/big'),0 FROM s`);
+  await query("ANALYZE TABLE entries, dirs"); // fresh bulk-loaded tables have no statistics: the planner would guess wrong
   console.log(`generated ${N} entries in ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   const total = (await query("SELECT COUNT(*) c FROM entries"))[0].c;
   const view = { name: "big", members: [{ source: "set", set: "big", prefix: "" }] };
@@ -83,6 +87,11 @@ try {
     const t = Date.now();
     const l = await ex.listDir(query, view, null, d);
     console.log(`listDir ${d}: ${l.folders.length} folders ${l.files.length} files truncated=${l.truncated} in ${Date.now() - t} ms (entries=${total}; includes mysql client spawn)`);
+  }
+  for (const [d, sort, desc, offset] of [["Data/big", "name", false, 0], ["Data/big", "size", true, 0], ["Data/big", "name", false, 100000 - 200], ["Data", "name", false, 0], ["Data/d1", "mtime", true, 0]]) {
+    const t = Date.now();
+    const p = await ex.pageDir(query, view, null, d, { sort, desc, offset, limit: 200 });
+    console.log(`pageDir ${d} sort=${sort}${desc ? " desc" : ""} offset=${offset}: ${p.folders.length} folders ${p.files.length} files hasNext=${p.hasNext} in ${Date.now() - t} ms (includes mysql client spawn)`);
   }
 } finally {
   await srv.stop();

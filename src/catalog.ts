@@ -102,6 +102,18 @@ export async function sql(cfg: ArchiwareConfig, statement: string, timeoutMs = 3
 // schema
 // ---------------------------------------------------------------------------
 
+export const SCHEMA_RESTORE_SELECTION = `CREATE TABLE IF NOT EXISTS restore_selection (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  session VARCHAR(64) NOT NULL,
+  view VARCHAR(190) NOT NULL,
+  at BIGINT NOT NULL,
+  path TEXT NOT NULL,
+  path_h BINARY(16) NOT NULL,
+  kind CHAR(1) NOT NULL,
+  added DATETIME NOT NULL,
+  UNIQUE KEY uq_sel (session, view, at, path_h)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
+
 export const SCHEMA: string[] = [
   `CREATE TABLE IF NOT EXISTS sets (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -131,6 +143,7 @@ export const SCHEMA: string[] = [
   CONSTRAINT fk_tars_set FOREIGN KEY (set_id) REFERENCES sets (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   SCHEMA_P5_CACHE,
+  SCHEMA_RESTORE_SELECTION,
   `CREATE TABLE IF NOT EXISTS entries (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   set_id INT UNSIGNED NOT NULL,

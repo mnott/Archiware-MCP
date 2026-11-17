@@ -14,7 +14,7 @@ A small read-only web page next to the P5 web UI:
 
 - One restore view over several sources (`/explore`): P5 backups and mac-pack tar packs merged into one folder tree with a backup-date dropdown ([below](#explore-one-restore-view-over-p5-backups-and-tar-packs)).
 
-Pages: `/` search, `/hit` detail, `/sets`, `/browse?set=NAME[&dir=sub/folder]`, `/explore?view=NAME[&at=YYYY-MM-DD HH:MM][&dir=sub/folder][&q=pattern]`, `/login`, `/logout`.
+Pages: `/` search, `/hit` detail, `/sets`, `/browse?set=NAME[&dir=sub/folder]`, `/explore?view=NAME[&at=YYYY-MM-DD HH:MM][&dir=sub/folder][&q=pattern]` (restore browser), `/selection`, `/restore`, `/details`, `/login`, `/logout`.
 
 ## Requirements
 
@@ -41,7 +41,7 @@ Database users (created or updated on every deploy):
 | User | Rights | Used by |
 |---|---|---|
 | `catalog` | all on `archive_catalog` | the MCP (`pack`, `catalog_*`, `index_sync`) and the dump |
-| `catalog_ro` | `SELECT` on `archive_catalog`; `INSERT`, `UPDATE` on `p5_cache` only | the web page |
+| `catalog_ro` | `SELECT` on `archive_catalog`; `INSERT`, `UPDATE` on `p5_cache`; `INSERT`, `UPDATE`, `DELETE` on `restore_selection` only | the web page |
 
 ## Set up the web viewer
 
@@ -292,15 +292,41 @@ This removes the containers and keeps everything on the host. Delete the install
 
 A member's `prefix` is the directory of its own path tree that is the root of the view; it is removed to get the view path. Above, the P5 path `/Volumes/Data/Reports/q1.xlsx` and the set path `Data/Reports/q1.xlsx` are both `Data/Reports/q1.xlsx` in the view. P5 client paths are absolute, set paths relative (as in the tar). Restart the page after a change (`docker compose restart catalog`).
 
-### The page
+### The restore browser
 
-`/explore?view=NAME&at=YYYY-MM-DD HH:MM&dir=sub/path&q=pattern`
+`/explore?view=NAME&at=YYYY-MM-DD HH:MM&dir=sub/path&q=pattern&sort=name|size|mtime&desc=1&page=N`
 
-- Top bar: view dropdown (a form: change the selection and press Go); date dropdown with "latest" first, then the backup points of the view, newest first, times in UTC: the distinct P5 backup times (`btime`) of the view's clients and the distinct `tars.packed_at` of its sets (at most 300 per member). A date typed into the URL as `YYYY-MM-DD HH:MM` means the end of that minute (`:59`); `YYYY-MM-DD HH:MM:SS` is exact.
-- Breadcrumb, then folders first, files after, each sorted by name; columns Name / Modification Date / Size; at most 2000 entries per folder.
-- Each file carries a location marker: "on disk" (tar of a set entry is on the pack root), "tape in library: BARCODE", "tape offline: BARCODE", or "no copy known". The tar of a set entry gets its tape location from the P5 index entry of the tar file itself, as `/hit` does (at most 30 tars looked up per page).
-- A set file links to `/hit` (detail and restore command), a P5 file to the search page for its full path (which prints the restore command). The page never restores.
-- The search box searches the view with the same as-of rule (exact name, or glob with `*` and `?`, same rules as the search page).
+The layout follows P5's "Restore > Browse" screen. Server-rendered HTML plus one small script (`/explore.js`, no framework, no CDN, no external font); without the script checkboxes and buttons still work.
+
+- **Top bar**: app name, Search, Browse, Sets, Log out.
+- **Sidebar**: "RESTORE" with "Restore selection" and a count badge, then "BROWSE" with every view of `views` by name; the open view is highlighted.
+- **Toolbar**: a Search button that opens a search field (searches the current view at the current date, same as-of rule, exact name or glob with `*` and `?`), and a date dropdown with a calendar icon showing the selected backup point, `16-Aug-2025 11:09` (UTC). The dropdown lists the newest 20 backup points of the view (distinct P5 `btime` of its clients and `tars.packed_at` of its sets, newest first) with a check mark on the selected one, and "more options ..." with a date-time input for any point in time (the view then shows the newest version at or before it). A URL date `YYYY-MM-DD HH:MM` means the end of that minute, `YYYY-MM-DD HH:MM:SS` is exact. Without `at` the newest backup point is shown as selected.
+- **Breadcrumb**: a back arrow, then one button per path segment (`docs > Data > Reports`), each a link.
+- **Table** with a sticky header: icon, Name (click the header to sort, default ascending; folders always first), Modification Date (`28-Sep-2022 09:19`), Size (`1.37 MiB`, `--` for folders) and a narrow "Where" column with a small badge: `disk` (the tar is on the pack root), `tape` (tape in the library), `offline <barcode>`, or `?` (no copy known). Click a folder name to open it; click a row to select it, Ctrl/Cmd-click toggles, Shift-click selects a range; the checkbox column does the same.
+- **Pager**: first, previous, page number input, next, refresh; 200 items per page. Paging is done in SQL (the files of a page are sorted and cut with `LIMIT/OFFSET`; folders need only the first `offset+200` names), so a folder with 100k entries renders its first page without loading the folder.
+- **Buttons** under the table: Restore To, Add to restore selection, Details.
+
+### Actions
+
+- **Details** (one selected entry; opens in a side panel, or as a page without the script). A file: its `/hit` detail (set file: tar, tape, restore command) or, for a P5 file, the backup it comes from, where it is and the `restore_options` command; plus a link to the search page listing every version. A folder: path, number of files in it and below, and the total size as of the date (per member; members are summed).
+- **Add to restore selection**: stores the selected paths with view and as-of point in the table `restore_selection(session, view, at, path, kind)` of the catalogue database, tied to the login session (a new login starts with an empty selection). "latest" is stored as the time of adding. The sidebar page `/selection` lists the items (view, date, kind, path) with "Remove selected", "Clear" and "Restore To". `catalog_init` creates the table; `viewer_deploy` creates it and grants `catalog_ro` `INSERT, UPDATE, DELETE` on it (an existing viewer needs `GRANT INSERT, UPDATE, DELETE ON archive_catalog.restore_selection TO 'catalog_ro'@'%'` or a redeploy; without the table the badge shows 0 and adding fails).
+- **Restore To** (selected rows or the whole restore selection): asks for a destination folder, default the configured restore folder (`restoreRoot`; never the original location, and `/` or a path with `..` is refused), then shows the restore **plan**: per item the source (tar on disk, tar on tape, P5 backup version), the tape barcodes that are needed, the size, and totals. The page then shows the exact CLI commands:
+
+  ```
+  archiware catalog_restore 'Data/Reports/q1.xlsx' --set 'data-mac' --to '/srv/restore/q1'
+    # then, with the planId it printed:
+  archiware catalog_restore 'Data/Reports/q1.xlsx' --set 'data-mac' --to '/srv/restore/q1' --yes --plan <planId>
+  ```
+
+  A file of a tar set uses `catalog_restore`, a P5 file `restore_version <path> <mtime-size>`, a folder of a P5 member `restore --at "<backup time>" <path>`. No command restores a whole folder out of a tar set; the plan lists the tars (on disk or on tape with barcode) and the files per tar. **The page never executes anything**: it has no "execute" button. The first command only prints the plan and its `planId`; running with `--yes --plan <planId>` is the operator's step, as described in [restore.md](restore.md). Without the viewer being able to import the CLI code (it is a separate build), the plan is derived from the same catalogue data the CLI reads; the CLI plan stays authoritative (free space, conflicts).
+
+Pages: `/explore`, `/explore.js`, `/details?view=&at=&p=f:path|d:path`, `/selection` (GET; POST `act=add|remove|clear`), `/restore` (GET with `from=selection`, or POST with the selected `p` values).
+
+### The page (before the restore browser)
+
+The older bare list had the same data; what changed is the layout, the paging and the actions above. Other facts that still hold:
+
+- A set file links to `/hit` (detail and restore command), a P5 file to the search page for its full path. Location markers come from the tar's own entry in the P5 index (at most 30 tars looked up per page).
 
 ### The as-of rule
 
@@ -327,7 +353,7 @@ The folder listing never scans a source table. Both file tables point to a direc
 | backup points | `p5_files.ix_p5_files_bt (client, btime)` (loose index scan), `tars.ix_tars_set_packed (set_id, packed_at)` |
 | name search | `names.uq_names_h` / `ix_names_name`, as in `find_file`; set side `entries.ix_entries_basename` |
 
-Measured with `scripts/bench-folder.mjs` (5M generated entries in one set, a 2.5M-file folder, 2000 further folders; private MySQL 8 on a laptop, time includes the `mysql` client spawn): listing a 1250-file folder 113 ms, the folder holding 2000 subfolders 195 ms, the 2.5M-file folder (cut at 2000 entries) 219 ms. Run it with `PATH=<mysql bin>:$PATH node scripts/bench-folder.mjs 5000000`.
+Measured with `scripts/bench-folder.mjs` (5M generated entries in one set, a 2.5M-file folder, 2000 further folders; private MySQL 8 on a laptop, time includes the `mysql` client spawn): listing a 1250-file folder 113 ms, the folder holding 2000 subfolders 195 ms, the 2.5M-file folder (cut at 2000 entries) 219 ms. The restore browser pages (same bench plus one extra folder of exactly 100k entries): page 1 of the 100k-entry folder 525 ms by name (cold), 345 ms by size descending, the last page 341 ms; the folder with 2000 subfolders 82 ms. The sort runs on narrow columns only; the tar names and paths are fetched for the 200 shown rows. Run it with `PATH=<mysql bin>:$PATH node scripts/bench-folder.mjs 5000000`.
 
 `catalog_init` adds missing columns and indexes to an older database (and backfills `dirs.parent_id` and `entries.dir_id`); on a database with a large `p5_files` the two new indexes take a while to build. `index_sync` sets `parent_id` for P5 directories.
 

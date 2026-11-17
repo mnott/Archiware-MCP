@@ -142,8 +142,8 @@ async function memberFiles(query: Query, m: Member, mdir: number, mpath: string,
 }
 
 /** Child folder names of member directory `mdir` that hold a visible file directly or below, up to `limit`, sorted by name. */
-async function memberFolders(query: Query, m: Member, mdir: number, at: number, limit: number): Promise<string[]> {
-  const kids = (await query("SELECT id, path FROM dirs WHERE parent_id=? AND id<>?", [mdir, mdir])).map((r) => ({ id: num(r.id), name: baseOf(String(r.path)) })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+async function memberFolders(query: Query, m: Member, mdir: number, at: number, limit: number, desc = false): Promise<string[]> {
+  const kids = (await query("SELECT id, path FROM dirs WHERE parent_id=? AND id<>?", [mdir, mdir])).map((r) => ({ id: num(r.id), name: baseOf(String(r.path)) })).sort((a, b) => (desc ? byName(b, a) : byName(a, b)));
   const sid = m.source === "set" ? await setId(query, m.set) : null;
   if (m.source === "set" && sid === null) return [];
   // [ids that have a visible file directly], [... or below]
@@ -256,4 +256,153 @@ function groupWinners(rows: Raw[]): ViewFile[] {
   const out: ViewFile[] = [];
   for (const g of byPath.values()) out.push(...pickWinners(g.map((r) => ({ ...r, name: r.path })) ).values());
   return out.map((f) => ({ ...f, name: baseOf(f.path) }));
+}
+
+// ------------------------------------------------------------------ paged listing (restore browser)
+
+export type SortKey = "name" | "size" | "mtime";
+export interface PageOpts {
+  sort: SortKey;
+  desc: boolean;
+  offset: number;
+  limit: number;
+}
+export interface Page {
+  folders: { name: string }[];
+  files: ViewFile[];
+  /** at least one more entry after this page */
+  hasNext: boolean;
+}
+
+const FILE_COLS = "name,size,mtime,bt,midx,pid,eid,tid";
+
+/**
+ * SQL of the visible files of directory `dirIds[i]` of every member (newest version per name inside a member, deleted winners hidden),
+ * then the newest across members (ties: first member). One row per name; optional `nameEq` restricts to one file name.
+ */
+function filesSql(view: View, dirIds: (number | null)[], sids: (number | null)[], at: number, nameEq?: string): { sql: string; params: unknown[] } | null {
+  const parts: string[] = [];
+  const params: unknown[] = [];
+  view.members.forEach((m, i) => {
+    const id = dirIds[i];
+    if (id === null) return;
+    if (m.source === "p5") {
+      parts.push(`SELECT ${FILE_COLS} FROM (SELECT n.name AS name, f.size AS size, f.mtime AS mtime, f.btime AS bt, ${i} AS midx, f.pid AS pid, 0 AS eid, 0 AS tid, 0 AS del, ROW_NUMBER() OVER (PARTITION BY f.name_id ORDER BY f.btime DESC, f.pid DESC) AS rn FROM p5_files f JOIN names n ON n.id=f.name_id WHERE f.client=? AND f.dir_id=? AND ${P5_VIS("f")}${nameEq === undefined ? "" : " AND n.name=?"}) x WHERE rn=1 AND del=0`);
+      params.push(m.client, id, at, at);
+      if (nameEq !== undefined) params.push(nameEq);
+    } else {
+      const sid = sids[i];
+      if (sid === null) return;
+      parts.push(`SELECT ${FILE_COLS} FROM (SELECT e.basename AS name, e.size AS size, COALESCE(UNIX_TIMESTAMP(e.mtime),0) AS mtime, UNIX_TIMESTAMP(t.packed_at) AS bt, ${i} AS midx, 0 AS pid, e.id AS eid, t.id AS tid, e.deleted AS del, ROW_NUMBER() OVER (PARTITION BY e.basename ORDER BY t.packed_at DESC, t.id DESC) AS rn FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.set_id=? AND e.dir_id=? AND ${TAR_VIS("t")}${nameEq === undefined ? "" : " AND e.basename=?"}) x WHERE rn=1 AND del=0`);
+      params.push(sid, id, at, at);
+      if (nameEq !== undefined) params.push(nameEq);
+    }
+  });
+  if (!parts.length) return null;
+  if (parts.length === 1) return { sql: parts[0], params };
+  return { sql: `SELECT ${FILE_COLS} FROM (SELECT u.*, ROW_NUMBER() OVER (PARTITION BY u.name ORDER BY u.bt DESC, u.midx ASC) AS r2 FROM (${parts.join(" UNION ALL ")}) u) w WHERE r2=1`, params };
+}
+
+function rowToFile(view: View, mpaths: string[], viewDir: string, r: Record<string, unknown>): ViewFile {
+  const m = view.members[num(r.midx)];
+  const name = String(r.name);
+  const path = viewDir ? `${viewDir}/${name}` : name;
+  const base = { name, path, size: num(r.size), mtime: num(r.mtime), backupTime: num(r.bt) };
+  if (m.source === "p5") {
+    const mp = mpaths[num(r.midx)];
+    return { ...base, source: { kind: "p5", client: m.client, btime: num(r.bt), pid: num(r.pid), path: `${mp === "/" ? "" : mp}/${name}` } };
+  }
+  return { ...base, source: { kind: "set", set: m.set, tarId: num(r.tid), tarName: String(r.tname), tarPath: String(r.tpath), path: String(r.epath) } };
+}
+
+/** the wide columns (tar name/path, entry path) of the rows of one page, fetched by id after sorting and cutting (the sort itself only carries the narrow columns) */
+async function withDetails(query: Query, rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  const eids = rows.map((r) => num(r.eid)).filter((n) => n > 0);
+  if (!eids.length) return rows;
+  const d = new Map((await query(`SELECT e.id AS eid, e.path AS epath, t.name AS tname, t.path AS tpath FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.id IN (${marks(eids.length)})`, eids)).map((x) => [num(x.eid), x]));
+  return rows.map((r) => ({ ...r, ...(d.get(num(r.eid)) ?? {}) }));
+}
+
+async function memberDirs(query: Query, view: View, dir: string): Promise<{ mpaths: string[]; dirIds: (number | null)[]; sids: (number | null)[] }> {
+  const mpaths = view.members.map((m) => memberDir(m.prefix, dir));
+  const dirIds = await Promise.all(mpaths.map((p) => dirId(query, p)));
+  const sids = await Promise.all(view.members.map((m) => (m.source === "set" ? setId(query, m.set) : Promise.resolve(null))));
+  return { mpaths, dirIds, sids };
+}
+
+/**
+ * One page of folder `viewDir` as of `at`: folders first (by name), then files in the chosen order. Files are sorted and cut in SQL
+ * (LIMIT/OFFSET); folders need only the names of the first offset+limit+1 qualifying child directories.
+ */
+export async function pageDir(query: Query, view: View, at: number | null, viewDir: string, o: PageOpts): Promise<Page> {
+  const t = at ?? nowS();
+  const dir = viewDir.replace(/^\/+|\/+$/g, "");
+  const offset = Math.max(0, Math.floor(o.offset));
+  const limit = Math.max(1, Math.min(1000, Math.floor(o.limit)));
+  const fdesc = o.sort === "name" && o.desc;
+  const { mpaths, dirIds, sids } = await memberDirs(query, view, dir);
+  const names = new Set<string>();
+  for (let i = 0; i < view.members.length; i++) {
+    const id = dirIds[i];
+    if (id === null) continue;
+    for (const n of await memberFolders(query, view.members[i], id, t, offset + limit + 1, fdesc)) names.add(n);
+  }
+  const all = [...names].map((name) => ({ name })).sort((a, b) => (fdesc ? byName(b, a) : byName(a, b)));
+  const slice = all.slice(offset, offset + limit);
+  if (all.length > offset + limit) return { folders: slice, files: [], hasNext: true };
+  const fs = filesSql(view, dirIds, sids, t);
+  if (!fs) return { folders: slice, files: [], hasNext: false };
+  const dirn = o.desc ? "DESC" : "ASC";
+  const order = o.sort === "size" ? `size ${dirn}, LOWER(name) ASC` : o.sort === "mtime" ? `mtime ${dirn}, LOWER(name) ASC` : `LOWER(name) ${dirn}, name ${dirn}`;
+  const want = limit - slice.length;
+  const rows = await query(`${fs.sql} ORDER BY ${order} LIMIT ${want + 1} OFFSET ${Math.max(0, offset - all.length)}`, fs.params);
+  return { folders: slice, files: (await withDetails(query, rows.slice(0, want))).map((r) => rowToFile(view, mpaths, dir, r)), hasNext: rows.length > want };
+}
+
+/** The file at view path `path` as of `at` (newest version, deleted hidden), or null. */
+export async function statFile(query: Query, view: View, at: number | null, path: string): Promise<ViewFile | null> {
+  const t = at ?? nowS();
+  const p = path.replace(/^\/+|\/+$/g, "");
+  const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+  const { mpaths, dirIds, sids } = await memberDirs(query, view, dir);
+  const fs = filesSql(view, dirIds, sids, t, baseOf(p));
+  if (!fs) return null;
+  const rows = await withDetails(query, await query(`${fs.sql} LIMIT 1`, fs.params));
+  return rows.length ? rowToFile(view, mpaths, dir, rows[0]) : null;
+}
+
+export interface FolderSource {
+  member: Member;
+  files: number;
+  bytes: number;
+  /** member-side path of the folder */
+  memberPath: string;
+  /** p5: newest backup time of the client at or before `at` */
+  p5At?: number;
+  /** set: tars that hold the visible files (at most 50, biggest first) */
+  tars?: { id: number; name: string; path: string; files: number; bytes: number }[];
+}
+
+/** Entries (visible files, folder itself and everything below) and bytes of a folder as of `at`, per member (members are summed: overlapping members count twice). */
+export async function folderSources(query: Query, view: View, at: number | null, viewDir: string): Promise<FolderSource[]> {
+  const t = at ?? nowS();
+  const dir = viewDir.replace(/^\/+|\/+$/g, "");
+  const out: FolderSource[] = [];
+  for (const m of view.members) {
+    const mpath = memberDir(m.prefix, dir);
+    const all = mpath === "" || mpath === "/";
+    const range = all ? "1=1" : `d.path>=? AND d.path<CONCAT(?,'0') AND (d.path=? OR d.path LIKE ?)`;
+    const rp = all ? [] : [mpath, mpath, mpath, `${escLike(mpath)}/%`];
+    if (m.source === "p5") {
+      const r = await query(`SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM (SELECT f.size AS size, ROW_NUMBER() OVER (PARTITION BY f.dir_id,f.name_id ORDER BY f.btime DESC) AS rn FROM dirs d JOIN p5_files f ON f.dir_id=d.id WHERE ${range} AND f.client=? AND ${P5_VIS("f")}) x WHERE rn=1`, [...rp, m.client, t, t]);
+      const b = await query("SELECT MAX(btime) AS b FROM p5_files WHERE client=? AND btime<=?", [m.client, t]);
+      out.push({ member: m, files: num(r[0]?.c), bytes: num(r[0]?.s), memberPath: mpath, p5At: num(b[0]?.b) });
+    } else {
+      const sid = await setId(query, m.set);
+      if (sid === null) { out.push({ member: m, files: 0, bytes: 0, memberPath: mpath, tars: [] }); continue; }
+      const rows = await query(`SELECT tid, tname, tpath, COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM (SELECT e.size AS size, e.deleted AS del, t.id AS tid, t.name AS tname, t.path AS tpath, ROW_NUMBER() OVER (PARTITION BY e.dir_id,e.basename ORDER BY t.packed_at DESC, t.id DESC) AS rn FROM dirs d JOIN entries e ON e.dir_id=d.id JOIN tars t ON t.id=e.tar_id WHERE ${range} AND e.set_id=? AND ${TAR_VIS("t")}) x WHERE rn=1 AND del=0 GROUP BY tid, tname, tpath ORDER BY s DESC`, [...rp, sid, t, t]);
+      out.push({ member: m, files: rows.reduce((a, r) => a + num(r.c), 0), bytes: rows.reduce((a, r) => a + num(r.s), 0), memberPath: mpath, tars: rows.slice(0, 50).map((r) => ({ id: num(r.tid), name: String(r.tname), path: String(r.tpath), files: num(r.c), bytes: num(r.s) })) });
+    }
+  }
+  return out;
 }
