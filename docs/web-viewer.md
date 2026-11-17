@@ -349,11 +349,20 @@ The folder listing never scans a source table. Both file tables point to a direc
 | sub-folders of a directory | `dirs.ix_dirs_parent (parent_id)` |
 | files of one directory, P5 | `p5_files.ix_p5_files_dir (dir_id)`; InnoDB adds the primary key (`client`, `eid`, `btime`) to it, so client and `btime` are checked in the index |
 | files of one directory, set | `entries.ix_entries_dir (set_id, dir_id, basename)`; `tars` by primary key for `packed_at` / `superseded` |
-| "is anything visible below this folder" | `dirs.ix_dirs_path (path(255))` range, then the two indexes above, `LIMIT 1` |
-| backup points | `p5_files.ix_p5_files_bt (client, btime)` (loose index scan), `tars.ix_tars_set_packed (set_id, packed_at)` |
+| "is anything visible below this folder" | `dir_presence` primary key (`src`, `dir_id`): one lookup per child folder (see below). Without rows for the member (not built yet): `dirs.ix_dirs_path (path(255))` range, then the two indexes above, `LIMIT 1` |
+| backup points | `p5_files.ix_p5_files_bt (client, btime)`: one `MAX(btime) ... btime < previous` seek per distinct btime (MariaDB has no loose index scan, and a recursive CTE with a correlated step is planned as a scan of the whole client; at most 300 steps), `tars.ix_tars_set_packed (set_id, packed_at)` |
 | name search | `names.uq_names_h` / `ix_names_name`, as in `find_file`; set side `entries.ix_entries_basename` |
 
 Measured with `scripts/bench-folder.mjs` (5M generated entries in one set, a 2.5M-file folder, 2000 further folders; private MySQL 8 on a laptop, time includes the `mysql` client spawn): listing a 1250-file folder 113 ms, the folder holding 2000 subfolders 195 ms, the 2.5M-file folder (cut at 2000 entries) 219 ms. The restore browser pages (same bench plus one extra folder of exactly 100k entries): page 1 of the 100k-entry folder 525 ms by name (cold), 345 ms by size descending, the last page 341 ms; the folder with 2000 subfolders 82 ms. The sort runs on narrow columns only; the tar names and paths are fetched for the 200 shown rows. Run it with `PATH=<mysql bin>:$PATH node scripts/bench-folder.mjs 5000000`.
+
+### Folder presence (`dir_presence`)
+
+Whether a folder has anything visible below it must not need a subtree scan at request time (a view-root folder can hold millions of files). The table `dir_presence(src, dir_id, first_at, last_at)` holds, for every directory with a file directly or anywhere below it, `src` = `p5:<client>` or `set:<set id>`, `first_at` = the earliest time a file in the subtree became visible (P5 `btime` / tar `packed_at`) and `last_at` = the latest time the subtree stops having a visible file (NULL = it still has files). A folder is listed at `at` when `first_at <= at AND (last_at IS NULL OR last_at > at)`.
+
+- Built from the per-directory aggregates (`GROUP BY dir_id`) and rolled up the `parent_id` chain in SQL, one level per pass (scratch table `dir_presence_work`, emptied afterwards), never in memory. Created by `catalog_init` / `viewer_deploy`; the viewer user needs only SELECT.
+- Maintenance: `index_sync --wait` rebuilds the client at its end, `catalog_import_macpack` rebuilds the set; a detached `index_sync` needs `catalog_presence_rebuild --client X` afterwards. For existing data run once: `archiware catalog_presence_rebuild --all` (or `--client X` / `--set NAME`). The rebuild is per source, not incremental, and safe to repeat.
+- Until a member has rows the browser falls back to the subtree scan (correct, but slow below view roots of big trees).
+- Known approximation: the folder keeps one interval `[first_at, last_at)`. A folder whose files were all deleted and later re-added shows during the gap. For sets an entry ends at its tar's `superseded` date or the first later deletion marker of its name; newest-wins between versions is not evaluated for folders (the file listing itself is exact).
 
 `catalog_init` adds missing columns and indexes to an older database (and backfills `dirs.parent_id` and `entries.dir_id`); on a database with a large `p5_files` the two new indexes take a while to build. `index_sync` sets `parent_id` for P5 directories.
 

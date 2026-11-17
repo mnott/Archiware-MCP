@@ -93,6 +93,46 @@ try {
     const p = await ex.pageDir(query, view, null, d, { sort, desc, offset, limit: 200 });
     console.log(`pageDir ${d} sort=${sort}${desc ? " desc" : ""} offset=${offset}: ${p.folders.length} folders ${p.files.length} files hasNext=${p.hasNext} in ${Date.now() - t} ms (includes mysql client spawn)`);
   }
+  // ---- P5 client: N rows over 100 directories below a view-root folder "Daten" (>= 1M files below it), ~50 distinct btimes;
+  // all files of s0..s98 are ended (dtime), only s99 is alive: the old subtree check must walk dead rows to find the one visible folder
+  const rp = await import(pathToFileURL(join(root, "dist/presence.js")).href);
+  await query("INSERT INTO dirs(path,h) VALUES ('/', UNHEX(LEFT(SHA2('/',256),32)))");
+  await query("INSERT INTO dirs(path,h,parent_id) VALUES ('/Daten', UNHEX(LEFT(SHA2('/Daten',256),32)), (SELECT id FROM (SELECT id FROM dirs WHERE path='/') x))");
+  await query("INSERT INTO dirs(path,h,parent_id) SELECT CONCAT('/Daten/s',n), UNHEX(LEFT(SHA2(CONCAT('/Daten/s',n),256),32)), (SELECT id FROM (SELECT id FROM dirs WHERE path='/Daten') x) FROM (SELECT a.n+10*b.n AS n FROM (SELECT 0 n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) a, (SELECT 0 n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) b) t");
+  await query("INSERT INTO names(name,h) VALUES ('f', UNHEX(LEFT(SHA2('f',256),32)))");
+  const t1 = Date.now();
+  await query(`INSERT /*+ SET_VAR(cte_max_recursion_depth=10000000) */ INTO p5_files(client,eid,btime,pid,name_id,dir_id,dtime,mtime,size,type) WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<${N}) SELECT 'Laptop', i, 1767225600+86400*MOD(i,50), 1, (SELECT id FROM names LIMIT 1), (SELECT id FROM dirs WHERE path=CONCAT('/Daten/s',MOD(i,100))), IF(MOD(i,100)=99, 0, 1767225600+86400*MOD(i,50)+1000), 1767225600, i, 2 FROM s`);
+  await query("ANALYZE TABLE p5_files, dirs");
+  console.log(`generated ${N} p5 rows in ${((Date.now() - t1) / 1000).toFixed(0)} s`);
+  const pview = { name: "Laptop", members: [{ source: "p5", client: "Laptop", prefix: "/" }] };
+  const oldPoints = async () => query("SELECT DISTINCT btime FROM p5_files WHERE client=? ORDER BY btime DESC LIMIT 300", ["Laptop"]);
+  const timed = async (label, fn) => {
+    const t = Date.now();
+    const r = await fn();
+    console.log(`${label}: ${Date.now() - t} ms (includes mysql client spawn)`);
+    return r;
+  };
+  const run = async (stmt) => (await query(stmt)).map((o) => Object.values(o));
+  const phase = async (name) => {
+    const pts = await timed(`[${name}] backupPoints (skip scan, one query per step, each step includes a mysql client spawn here)`, () => ex.backupPoints(query, pview));
+    // the same 50 seeks in ONE client call: the server-side cost without a mysql client spawn per step
+    await timed(`[${name}] backupPoints seeks only (${pts.length} MAX seeks, one client call)`, () => query(pts.map((p) => `SELECT MAX(btime) FROM p5_files WHERE client='Laptop' AND btime<${p};`).join("\n")));
+    if (name === "before") { const o = await timed("[before] old SELECT DISTINCT btime ...", oldPoints); assert.equal(o.length, pts.length); }
+    console.log(`  ${pts.length} distinct btimes`);
+    for (const d of ["", "Daten"]) {
+      const l = await timed(`[${name}] listDir Laptop root=${JSON.stringify(d)}`, () => ex.listDir(query, pview, null, d));
+      console.log(`  ${l.folders.length} folders ${l.files.length} files`);
+    }
+    const l2 = await timed(`[${name}] set big listDir "Data" (folders below 100k/5M entries)`, () => ex.listDir(query, view, null, "Data"));
+    console.log(`  ${l2.folders.length} folders`);
+  };
+  await phase("before"); // no dir_presence rows: the old subtree EXISTS path
+  const r0 = Date.now();
+  await rp.rebuildP5Presence(run, "Laptop");
+  const r1 = Date.now();
+  await rp.rebuildSetPresence(run, Number(sid));
+  console.log(`rebuild dir_presence: p5 ${N} rows ${r1 - r0} ms, set ${N + 100000} entries ${Date.now() - r1} ms`);
+  await phase("after");
 } finally {
   await srv.stop();
 }

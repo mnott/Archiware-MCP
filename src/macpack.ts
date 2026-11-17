@@ -33,7 +33,7 @@
  */
 
 import type { ArchiwareConfig, MacPackSet } from "./config.js";
-import { CATALOG_DB, catalogInit, q, runRemote, runScript, sql, type Progress } from "./catalog.js";
+import { CATALOG_DB, catalogInit, catalogPresenceRebuild, q, runRemote, runScript, sql, type Progress } from "./catalog.js";
 import { parentPathSql, pathHashSql } from "./indexschema.js";
 import { P5Error, shellQuote } from "./transport.js";
 
@@ -260,6 +260,7 @@ async function importOne(cfg: ArchiwareConfig, s: MacPackSet, mysqlc: string, pr
   const line = r.stdout.split("\n").find((l) => l.startsWith("EXPORTED"));
   const importedFiles = line ? Number(line.split(" ")[2] ?? 0) : 0;
   const sid = (await sql(cfg, `SELECT id FROM sets WHERE name=${q(s.name)}`))[0][0];
+  await catalogPresenceRebuild(cfg, { set: s.name }, progress);
   const supersededNotNull = Number((await sql(cfg, `SELECT COUNT(*) FROM tars WHERE set_id=${sid} AND superseded IS NOT NULL`))[0][0] ?? 0);
   return { set: s.name, importedArchives: fresh.length, importedFiles, importedBytes: fresh.reduce((x, a) => x + a.bytes, 0), skippedArchives: archives.length - fresh.length, supersededNotNull };
 }
