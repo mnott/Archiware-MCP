@@ -2,7 +2,7 @@
 // retention step present, park time 30 days; cleanup stops scheduled jobs, refuses running/pending.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -41,17 +41,18 @@ test("run_tasks_once dry run copies retention; park time is 30 days", async () =
 
 // --- run_tasks_once_cleanup ------------------------------------------------------------------
 
-const NSDCHAT_CLEANUP = (jobNames) => [
+const NSDCHAT_CLEANUP = () => [
   "#!/bin/sh",
   // the batch runs the fake quoted: "'<fake>' '-c' <args...>"; sh strips the quotes, then drop the fake path and -c
   'while [ "$1" != "-c" ] && [ $# -gt 0 ]; do shift; done; shift',
   `echo "CALL $*" >> "$AW_LOG"`,
   // dash does not match a two-word pattern against "$1 $2 $3": route the two-word calls on "$*" first.
   // ${VAR-} (not :-) so an empty job list prints nothing instead of "<empty>".
+  // Live P5: `Job pending` lists every job in the job database — the same ids as `Job names`,
+  // scheduled ones included; `Job running` only the running ones. Only `Job <id> status` separates them.
   'case "$*" in',
   '  "Job running") echo "${AW_RUNNING-}"; exit 0;;',
-  '  "Job pending") echo "${AW_PENDING-}"; exit 0;;',
-  `  "Job names") echo "${jobNames}"; exit 0;;`,
+  '  "Job pending") echo "${AW_ALL-}"; exit 0;;',
   "esac",
   // dash matches a three-word pattern against "$1 $2" only when the string has exactly two words, so route all three-word calls on "$*" too.
   // P5 prints the client in single quotes; \047 is bash's octal escape (dash's printf does not expand it).
@@ -60,6 +61,8 @@ const NSDCHAT_CLEANUP = (jobNames) => [
   '  "Job 13865 describe") bash -c "printf \'mcp-once-X - \\047c1\\047\\n\'";;',
   '  "Job 13869 describe") bash -c "printf \'mcp-once-X - \\047c1\\047\\n\'";;',
   '  "Job 13878 describe") bash -c "printf \'mcp-once-X - \\047c1\\047\\n\'";;',
+  // a scheduled job of ANOTHER plan (describe does not start with "mcp-once-X - ")
+  '  "Job 13900 describe") bash -c "printf \'plan2 - \\047c1\\047\\n\'"; echo scheduled;;',
   // after `stop` the job is gone from REST (404) and nsdchat answers cancelled/exception (as on a live P5)
   '  "Job 13865 status") if [ -f "$AW_DIR/job13865" ]; then echo scheduled; else echo cancelled; fi;;',
   '  "Job 13865 completion") if [ ! -f "$AW_DIR/job13865" ]; then echo exception; fi;;',
@@ -88,9 +91,9 @@ const FAKE_CURL = [
   "",
 ].join("\n");
 
-/** cfg against the fake nsdchat/curl; job13865 exists until DELETE. AW_RUNNING/AW_PENDING feed the fake's `Job running`/`pending`. */
-async function cleanupHarness(dir, jobNames) {
-  writeFileSync(join(dir, "nsdchat"), NSDCHAT_CLEANUP(jobNames));
+/** cfg against the fake nsdchat/curl; job13865 exists until DELETE. AW_ALL feeds `Job pending` (every job in the db), AW_RUNNING `Job running`. */
+async function cleanupHarness(dir) {
+  writeFileSync(join(dir, "nsdchat"), NSDCHAT_CLEANUP());
   chmodSync(join(dir, "nsdchat"), 0o755);
   writeFileSync(join(dir, "curl"), FAKE_CURL);
   chmodSync(join(dir, "curl"), 0o755);
@@ -99,7 +102,8 @@ async function cleanupHarness(dir, jobNames) {
   process.env.AW_DIR = dir;
   process.env.AW_LOG = join(dir, "log");
   // the REST client runs `curl` through sh -c: put a shim first on PATH that execs the fake
-  const shimDir = join(root, ".pai-scratch", "bin");
+  const shimDir = join(dir, "bin");
+  mkdirSync(shimDir);
   writeFileSync(join(shimDir, "curl"), '#!/bin/sh\nexec "$AW_DIR/curl" "$@"\n');
   chmodSync(join(shimDir, "curl"), 0o755);
   process.env.PATH = `${shimDir}:${process.env.PATH}`;
@@ -111,9 +115,10 @@ async function cleanupHarness(dir, jobNames) {
 test("run_tasks_once_cleanup stops scheduled jobs of the temp plan, then deletes it", async () => {
   const dir = mkdtempSync(join(tmpdir(), "awm-clean-"));
   try {
-    const { cfg, runTasksOnceCleanup } = await cleanupHarness(dir, "13865");
+    const { cfg, runTasksOnceCleanup } = await cleanupHarness(dir);
+    // live-like: `Job pending` also lists the scheduled job; nothing runs
     process.env.AW_RUNNING = "";
-    process.env.AW_PENDING = "";
+    process.env.AW_ALL = "13865";
     // dry run: lists the scheduled job(s) that WOULD be stopped, nothing executed
     const dry = await runTasksOnceCleanup(cfg, "9", false);
     assert.equal(dry.confirmationRequired, true);
@@ -130,13 +135,14 @@ test("run_tasks_once_cleanup stops scheduled jobs of the temp plan, then deletes
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("run_tasks_once_cleanup still refuses while a running or pending job of the plan exists", async () => {
+test("run_tasks_once_cleanup still refuses while a running job of the plan exists", async () => {
   const dir = mkdtempSync(join(tmpdir(), "awm-clean-"));
   try {
-    const { cfg, runTasksOnceCleanup } = await cleanupHarness(dir, "13865 13869 13878");
+    const { cfg, runTasksOnceCleanup } = await cleanupHarness(dir);
+    // scheduled + running + pending jobs of the plan, all listed by `Job pending` (as on a live P5)
     process.env.AW_RUNNING = "13869";
-    process.env.AW_PENDING = "13878";
-    // scheduled job present too: running/pending still block, same message as before
+    process.env.AW_ALL = "13865 13869 13878";
+    // running/pending still block, same message as before; the scheduled job is NOT stopped
     await assert.rejects(() => runTasksOnceCleanup(cfg, "9", true), (e) => {
       assert.equal(e.message, "plan 9 still has active job(s): 13869, 13878");
       return true;
@@ -144,5 +150,24 @@ test("run_tasks_once_cleanup still refuses while a running or pending job of the
     const calls = readFileSync(join(dir, "log"), "utf8");
     assert.doesNotMatch(calls, /Job 13865 stop/);
     assert.doesNotMatch(calls, /BackupPlan 9 delete/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("run_tasks_once_cleanup ignores a scheduled job of another plan", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "awm-clean-"));
+  try {
+    const { cfg, runTasksOnceCleanup } = await cleanupHarness(dir);
+    // 13900 is scheduled but belongs to plan2 (describe "plan2 - 'c1'"): not stopped, not blocking
+    process.env.AW_RUNNING = "";
+    process.env.AW_ALL = "13865 13900";
+    const dry = await runTasksOnceCleanup(cfg, "9", false);
+    assert.match(dry.note, /13865/);
+    assert.doesNotMatch(dry.note, /13900/);
+    const r = await runTasksOnceCleanup(cfg, "9", true);
+    assert.deepEqual(r.stoppedScheduled, ["13865"]);
+    const calls = readFileSync(join(dir, "log"), "utf8");
+    assert.doesNotMatch(calls, /Job 13900 status/);
+    assert.doesNotMatch(calls, /Job 13900 stop/);
+    assert.match(calls, /BackupPlan 9 delete/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

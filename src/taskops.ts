@@ -386,21 +386,27 @@ export async function runTasksOnceCleanup(cfg: ArchiwareConfig, planId: string, 
   if (d.rc !== 0 || !name) throw new P5Error(`no such backup plan: ${planId}`);
   if (!name.startsWith(ONCE_PREFIX)) throw new P5Error(`refusing: plan ${planId} ("${name}") is not a temporary ${ONCE_PREFIX}* plan`);
   // The scheduled jobs of the parked event belong to the temp plan and must be stopped, not waited for.
-  const act = await nsdchatCalls(cfg, [["Job", "running"], ["Job", "pending"], ["Job", "names"]]);
-  const blockingIds = [...parseTclList(out(act[0])), ...parseTclList(out(act[1]))];
-  const scheduledIds = parseTclList(out(act[2]));
-  const allIds = [...new Set([...blockingIds, ...scheduledIds])];
+  // `Job pending` lists every job in the job database (the same ids as `Job names`, so calling
+  // that adds nothing); only `Job <id> status` tells running/pending from scheduled.
+  const act = await nsdchatCalls(cfg, [["Job", "running"], ["Job", "pending"]]);
+  const allIds = [...new Set([...parseTclList(out(act[0])), ...parseTclList(out(act[1]))])];
   let busy: string[] = [];
   let scheduled: string[] = [];
   if (allIds.length) {
     const ds = await nsdchatCalls(cfg, allIds.map((i) => ["Job", i, "describe"]));
-    const mine = new Set(allIds.filter((_, i) => out(ds[i])?.startsWith(`${name} - `)));
-    busy = blockingIds.filter((i) => mine.has(i));
-    scheduled = scheduledIds.filter((i) => mine.has(i));
+    const mine = allIds.filter((_, i) => out(ds[i])?.startsWith(`${name} - `));
+    // one round trip: the status of every job of this plan (running/pending block, scheduled stop)
+    const sts = await nsdchatCalls(cfg, mine.map((i) => ["Job", i, "status"]));
+    mine.forEach((id, i) => {
+      const s = (out(sts[i]) ?? "").toLowerCase();
+      if (s === "running" || s === "pending") busy.push(id);
+      else if (s === "scheduled") scheduled.push(id);
+    });
   }
   if (!confirm) {
     const stopNote = scheduled.length ? ` Scheduled job(s) ${scheduled.join(", ")} of this plan WOULD be stopped first.` : "";
-    return mutate(cfg, ["BackupPlan", planId, "delete"], false, `Deletes the temporary run-once plan ${planId} ("${name}") if none of its jobs is running or pending.${stopNote}`);
+    const busyNote = busy.length ? ` Active job(s) of this plan: ${busy.join(", ")}.` : "";
+    return mutate(cfg, ["BackupPlan", planId, "delete"], false, `Deletes the temporary run-once plan ${planId} ("${name}") if none of its jobs is running or pending.${stopNote}${busyNote}`);
   }
   if (busy.length) throw new P5Error(`plan ${planId} still has active job(s): ${busy.join(", ")}`);
   const stoppedScheduled: string[] = [];
