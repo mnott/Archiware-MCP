@@ -9,7 +9,7 @@ A P5 backup plan holds events (when, which pool, which level) and tasks (which f
 1. Look: `plans` (all plans with enabled flag, events, tasks), `plan <id>` (one plan in detail), `jobs` (running and scheduled), `job-history --plan <name|id> --limit 5` (past runs), `find-tasks <substring>` (which plan backs up a folder).
 2. Add a folder: `add_plan_folder <plan> <path>` (preview), then with `--yes`. The new task is enabled.
 3. Dry run: `dryrun_plan <id>` starts a P5 dry-run job. It is safe and needs no `--yes`.
-4. Run chosen tasks once: `run-once <plan> <task...> [--pool P] [--level full|incr]` (preview), then `--yes`. P5 cannot submit a subset of a plan, so the tool copies the tasks into a temporary plan `mcp-once-<timestamp>` and starts it. When the job is finished, `run-once-cleanup <temp plan> --yes`.
+4. Run chosen tasks once: `run-once <plan> <task...> [--pool P] [--level full|incr]` (preview), then `--yes`. P5 cannot submit a subset of a plan, so the tool copies the tasks into a temporary plan `mcp-once-<timestamp>` and starts it. The source plan's retention is copied. When the job is finished, `run-once-cleanup <temp plan> --yes` (within 30 days: the temporary plan's event is parked 30 days ahead and fires once by itself after that).
 5. Start a whole plan now: `start_plan <id> --yes`.
 6. Switch on or off: `enable_plan <id>` / `disable_plan <id>` / `task enable <task>` / `task disable <task>`, each with `--yes`.
 7. Stop: `stop_job <id> --yes` for a scheduled job, `job_cancel <id> --yes` for a running or waiting one.

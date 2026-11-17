@@ -867,7 +867,7 @@ server.registerTool(
   "run_tasks_once",
   {
     description:
-      "Backs up chosen tasks of a plan once, without running the whole plan. P5 cannot submit a task subset, so a temporary plan 'mcp-once-<timestamp>' with copies of those tasks and one event into the pool is created and started; returns the temp plan id and job id. The temp plan is kept until run_tasks_once_cleanup is called after the job finished. Requires confirm:true.",
+      "Backs up chosen tasks of a plan once, without running the whole plan. P5 cannot submit a task subset, so a temporary plan 'mcp-once-<timestamp>' with copies of those tasks and one event into the pool is created and started; returns the temp plan id and job id. The temp plan copies the source plan's retention and is kept until run_tasks_once_cleanup is called after the job finished; call it within 30 days, because the plan's event is parked 30 days ahead and fires once by itself after that. Requires confirm:true.",
     inputSchema: {
       plan: z.string().describe("Source plan id"),
       tasks: z.array(z.string()).min(1).describe("Task ids of that plan"),

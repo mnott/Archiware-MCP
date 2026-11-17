@@ -29,6 +29,7 @@
 - Fix: `index_sync` read P5's live `files.db` with `immutable=1`, which fails ("database disk image is malformed") while P5 writes the index. Each phase now reads a private copy (`cp` of the db and its WAL, never the `-shm`; `quick_check`, up to 3 attempts, free space checked first); the source is never opened by SQLite.
 
 ### Fixes
+- `run_tasks_once` / `run-once` still failed on a live P5 8.0.6 ("no event found", exit 100): P5's `startnow` only considers events inside a limited horizon, 5 years ahead fails, 30 days works. The event is now parked 30 days ahead, so run `run_tasks_once_cleanup` within 30 days or the temporary plan fires once by itself. The temporary plan also copies the source plan's retention (a new plan defaults to 28 days, which expired the saved index entries early).
 - Restore preview for a P5 backup version: a single file is shown where P5 puts it with "Relocate to directory" (`<destination>/<name>`), the folder layout is marked unverified, the size from P5's index is marked approximate, and the GUI steps say to replace the folder P5 pre-fills (the original directory).
 - `run_tasks_once` / `run-once` failed with exit 100 ("cli: could not schedule startnow for the plan"): the new event of the temporary plan had no frequency and firstrun 0. It now gets frequency `M 10 1 6` and a first run five years ahead (read back and verified) before `startnow`, so the plan also never fires by itself. nsdchat failures in this flow now include P5's `geterror` text. The dry-run step list shows the new calls.
 

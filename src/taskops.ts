@@ -250,8 +250,13 @@ export async function taskSetDirectories(cfg: ArchiwareConfig, task: string, dir
 
 export const ONCE_PREFIX = "mcp-once-";
 
-/** The temporary plan's event is parked this far in the future so the plan never fires on its own. */
-export const ONCE_PARK_SECONDS = 5 * 365 * 24 * 3600;
+/**
+ * The temporary plan's event is parked this far in the future. It must lie inside P5's
+ * startnow horizon: 5 years ahead fails ("no event found", "could not schedule startnow"),
+ * 30 days works. Consequence: the plan must be removed with run_tasks_once_cleanup before
+ * that date, otherwise its event fires once by itself.
+ */
+export const ONCE_PARK_SECONDS = 30 * 24 * 3600;
 const ONCE_FREQUENCY = "M 10 1 6";
 
 /** nsdchat that appends P5's `geterror` text to the thrown error (P5 prints nothing else for a failed call). */
@@ -300,9 +305,12 @@ export async function runTasksOnce(
     if (!usePool) throw new P5Error("no pool given and the plan has no event to take one from; pass pool");
   }
   const reads = await nsdchatCalls(cfg, tasks.flatMap((t) => [["BackupTask", t, "client"], ["BackupTask", t, "dirlist"], ["BackupTask", t, "filter"], ["BackupTask", t, "crossmounts"]]));
+  const retention = out((await nsdchatCalls(cfg, [["BackupPlan", planId, "retention"]]))[0]);
   const src = tasks.map((t, i) => ({ t, client: out(reads[i * 4]) ?? "localhost", dirs: parseTclList(out(reads[i * 4 + 1])), filter: out(reads[i * 4 + 2]), cross: out(reads[i * 4 + 3]) === "1" }));
 
   const steps: string[][] = [["BackupPlan", "create", tmp]];
+  // A new plan defaults to 28 days retention, which would expire the saved index entries early.
+  if (retention) steps.push(["BackupPlan", "<temp plan>", "retention", retention]);
   for (const s of src) {
     steps.push(["BackupPlan", "<temp plan>", "addtask"]);
     steps.push(["BackupTask", "<new task>", "client", s.client], ["BackupTask", "<new task>", "dirlist", ...s.dirs], ["BackupTask", "<new task>", "enable"]);
@@ -311,16 +319,17 @@ export async function runTasksOnce(
   steps.push(
     ["BackupPlan", "<temp plan>", "newevent", usePool],
     ["CalendarEvent", "<new event>", "level", lvl],
-    ["CalendarEvent", "<new event>", "frequency", ONCE_FREQUENCY], ["CalendarEvent", "<new event>", "firstrun", "<now + 5 years>"],
+    ["CalendarEvent", "<new event>", "frequency", ONCE_FREQUENCY], ["CalendarEvent", "<new event>", "firstrun", "<now + 30 days>"],
     ["CalendarEvent", "<new event>", "frequency"], ["CalendarEvent", "<new event>", "firstrun"],
     ["BackupPlan", "<temp plan>", "startnow"],
   );
-  const note = `Backs up task(s) ${tasks.join(", ")} of plan ${planId} ONCE (${level}, pool ${usePool}) via a temporary plan "${tmp}" holding copies of those tasks. The temporary plan stays until you run run_tasks_once_cleanup on it after the job finished.`;
+  const note = `Backs up task(s) ${tasks.join(", ")} of plan ${planId} ONCE (${level}, pool ${usePool}) via a temporary plan "${tmp}" holding copies of those tasks. The temporary plan stays until you run run_tasks_once_cleanup on it after the job finished; run that cleanup within 30 days, otherwise the plan's parked event fires once by itself.`;
   if (!confirm) return wouldRunSteps(cfg, steps, note);
 
   const plan = (await nsdchatE(cfg, ["BackupPlan", "create", tmp])).trim();
   if (!plan) throw new P5Error("BackupPlan create returned no plan id");
   try {
+    if (retention) await nsdchatE(cfg, ["BackupPlan", plan, "retention", retention]);
     for (const s of src) {
       const task = (await nsdchatE(cfg, ["BackupPlan", plan, "addtask"])).trim();
       if (!task) throw new P5Error(`addtask on ${plan} returned no task`);
@@ -354,7 +363,7 @@ export async function runTasksOnce(
       tasks,
       pool: usePool,
       level,
-      cleanup: `run_tasks_once_cleanup ${plan} (after the job has finished)`,
+      cleanup: `run_tasks_once_cleanup ${plan} (after the job has finished, and within 30 days: the parked event would fire once by itself after that)`,
     };
   } catch (e) {
     await deletePlan(cfg, plan, true).catch(() => undefined);
