@@ -118,6 +118,8 @@ export interface ArchiwareConfig {
   viewerHost: string;
   /** Install dir of the viewer on that host (holds docker-compose.yaml, secrets/, dumps/). Written by viewer_deploy. */
   viewerDir: string;
+  /** Local directory under which tape_label --write saves its labels (<docsDir>/Tape Labels/...). Empty = write refused, print only. */
+  labelDocsDir: string;
 }
 
 /**
@@ -165,6 +167,7 @@ export const DEFAULT_CONFIG: ArchiwareConfig = {
   cacheTtlMinutes: 60,
   viewerHost: "",
   viewerDir: "",
+  labelDocsDir: "",
 };
 
 export function configPath(): string {
@@ -246,6 +249,7 @@ export function buildConfig(file: Partial<ArchiwareConfig>): ArchiwareConfig {
     cacheTtlMinutes: file.cacheTtlMinutes ?? DEFAULT_CONFIG.cacheTtlMinutes,
     viewerHost: file.viewerHost ?? DEFAULT_CONFIG.viewerHost,
     viewerDir: trimSlash(file.viewerDir ?? DEFAULT_CONFIG.viewerDir),
+    labelDocsDir: expandHome(trimSlash(file.labelDocsDir ?? DEFAULT_CONFIG.labelDocsDir)),
   };
 }
 

@@ -20,6 +20,7 @@ import * as cops from "./containerops.js";
 import { p5ConfigBackup } from "./configbackup.js";
 import { p5DrKit } from "./drkit.js";
 import * as tops from "./taskops.js";
+import * as tl from "./tapelabel.js";
 import * as cat from "./catalog.js";
 import * as mp from "./macpack.js";
 import * as idx from "./indexsync.js";
@@ -792,6 +793,25 @@ server.registerTool(
   async ({ plan, status, since, limit }) => {
     try {
       return text(await tops.jobHistory(cfg, { plan, status, since, limit }));
+    } catch (e) {
+      return err(e);
+    }
+  },
+);
+
+server.registerTool(
+  "tape_label",
+  {
+    description:
+      "Read-only printable 'tape box label' for ONE volume (id, label or barcode): header (pool, plan, written from–to, job id range, ok/warning/failed, total size + files, recycle date), a table of sources with data sorted by size, and blank Out/Back lines to fill in by hand. Jobs that wrote to the tape are found by walking completed job ids downward like job_history and matching each job's protocol volume table against the volume's label/barcode — nsdchat only, never P5's SQLite. write:true also saves it to <labelDocsDir>/Tape Labels/<label> <barcode> - <YYYY-MM>.md (refused if config key labelDocsDir is unset).",
+    inputSchema: {
+      volume: z.string().describe("Volume id, label or barcode"),
+      write: z.boolean().optional().describe("Also save the label under labelDocsDir/Tape Labels/ (default false)"),
+    },
+  },
+  async ({ volume, write }) => {
+    try {
+      return text(await tl.tapeLabel(cfg, volume, Boolean(write)));
     } catch (e) {
       return err(e);
     }

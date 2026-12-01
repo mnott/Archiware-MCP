@@ -20,6 +20,7 @@ import * as cops from "./containerops.js";
 import { p5ConfigBackup } from "./configbackup.js";
 import { p5DrKit } from "./drkit.js";
 import * as tops from "./taskops.js";
+import * as tl from "./tapelabel.js";
 import { restRequest, restResources, type RestMethod } from "./rest.js";
 import * as lib from "./libops.js";
 import * as gov from "./govops.js";
@@ -74,6 +75,8 @@ Commands:
   job_cancel <id>        cancel a running or waiting job via REST (needs --yes)
   job-history [--plan <name|id>] [--status <s>] [--since YYYY-MM-DD] [--limit N]
                          past jobs (newest first): plan, task, status, start, size, files, source line
+  tape_label <volume id|label|barcode> [--write]
+                         printable tape box label: header + sources sorted by size + Out/Back lines (--write saves under labelDocsDir/Tape Labels/)
   find-tasks <substring> plans and tasks whose directories contain the substring (+ enabled flags)
   task enable|disable <task>                      enable/disable a backup task, read back (needs --yes)
   task set-dirs <task> <dir...>                   replace a task's directories, read back (needs --yes)
@@ -136,7 +139,7 @@ Options:
 
 const VALUE_FLAGS = new Set(["drive", "plan", "status", "since", "limit", "pool", "level", "exception", "filter", "retention", "method", "body", "config", "job", "mail-slot", "at", "client", "days", "password-file", "server", "port", "tls", "sender", "user", "recipients", "set", "max", "into", "to", "on-conflict", "host", "dir", "data-dir", "network", "catalog-ip", "db-ip", "p5-index", "pack-root", "subpath", "viewer-user", "p5-base-url", "tz", "db-buffer-pool", "from", "source-tls", "under", "out", "source", ...Object.keys(SETUP_FLAGS)]);
 
-const BOOL_FLAGS = new Set(["all", "barcode", "check", "detach", "erase-known", "force-sync", "force", "full", "help", "job", "json", "mail", "no-dtime", "no-register", "replan", "rerun", "restart", "simulate", "skip-backup-check", "status", "version", "yes"]);
+const BOOL_FLAGS = new Set(["all", "barcode", "check", "detach", "erase-known", "force-sync", "force", "full", "help", "job", "json", "mail", "no-dtime", "no-register", "replan", "rerun", "restart", "simulate", "skip-backup-check", "status", "version", "write", "yes"]);
 
 /** Usage block of one command: its line in USAGE plus the indented continuation lines. */
 function usageOf(cmd: string): string {
@@ -344,6 +347,10 @@ function printResult(name: string, data: unknown, json: boolean) {
       console.log(`\n${h.jobs.length} job(s); ${h.scannedIds} ids scanned in ${h.roundTrips} ssh round trips`);
       break;
     }
+    case "tape_label":
+      console.log((d as { markdown: string }).markdown);
+      if ((d as { savedTo?: string }).savedTo) console.log(`\nSaved to ${(d as { savedTo: string }).savedTo}`);
+      break;
     case "find-tasks":
       table((d as unknown as { matches: Record<string, unknown>[] }).matches, ["plan", "describe", "plan_enabled", "task", "task_enabled", "directories"]);
       break;
@@ -778,6 +785,12 @@ async function main() {
     case "job-history": {
       const lim = values.get("limit");
       printResult("job-history", await tops.jobHistory(cfg, { plan: values.get("plan"), status: values.get("status"), since: values.get("since"), limit: lim === undefined ? undefined : Number(lim) }), json);
+      break;
+    }
+    case "tape_label": {
+      const ref = positional[1];
+      if (!ref) throw new Error("usage: archiware tape_label <volume id|label|barcode> [--write]");
+      printResult("tape_label", await tl.tapeLabel(cfg, ref, flags.has("write")), json);
       break;
     }
     case "find-tasks": {
