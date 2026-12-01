@@ -92,6 +92,8 @@ export interface ArchiwareConfig {
   drKitDir: string;
   /** How many verified p5_config_backup copies to keep under <backupDir>/p5-config. Default 7. */
   p5ConfigBackupKeep: number;
+  /** Hours a p5_config_backup run may take before it is killed (nice/ionice make it slow on busy disks). Default 16, stays below the daily cron interval. */
+  configBackupTimeoutHours?: number;
   /** Months back governance_report looks for runs when judging plans. Default 3. */
   governanceMonths: number;
   /** Days a plan may stay disabled before governance_report flags it. Default 60. */
@@ -154,6 +156,7 @@ export const DEFAULT_CONFIG: ArchiwareConfig = {
   mailSilenceDays: 3,
   drKitDir: "",
   p5ConfigBackupKeep: 7,
+  configBackupTimeoutHours: 16,
   governanceMonths: 3,
   disabledDays: 60,
   catalogMysqlContainer: "mysql",
@@ -224,6 +227,7 @@ export function buildConfig(file: Partial<ArchiwareConfig>): ArchiwareConfig {
     mailSilenceDays: file.mailSilenceDays ?? DEFAULT_CONFIG.mailSilenceDays,
     drKitDir: trimSlash(file.drKitDir ?? DEFAULT_CONFIG.drKitDir),
     p5ConfigBackupKeep: file.p5ConfigBackupKeep ?? DEFAULT_CONFIG.p5ConfigBackupKeep,
+    configBackupTimeoutHours: file.configBackupTimeoutHours ?? DEFAULT_CONFIG.configBackupTimeoutHours,
     governanceMonths: file.governanceMonths ?? DEFAULT_CONFIG.governanceMonths,
     disabledDays: file.disabledDays ?? DEFAULT_CONFIG.disabledDays,
     catalogMysqlContainer: file.catalogMysqlContainer ?? DEFAULT_CONFIG.catalogMysqlContainer,

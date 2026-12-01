@@ -22,7 +22,11 @@ import { dateStamp } from "./containerops.js";
 import { SH_DB_BACKUP_LOOP, SH_SNAPSHOT } from "./sqlitesafe.js";
 
 export const CONFIG_BACKUP_WARN_H = 36;
-const RUN_MS = 6 * 3600_000;
+
+/** Pure: how long a p5_config_backup run may take (default 16 h). */
+export function configBackupTimeoutMs(cfg: Pick<ArchiwareConfig, "configBackupTimeoutHours">): number {
+  return (cfg.configBackupTimeoutHours ?? 16) * 3600_000;
+}
 const STAMP_RE = /^\d{8}-\d{6}$/;
 
 export const configBackupRoot = (cfg: Pick<ArchiwareConfig, "backupDir">) => `${cfg.backupDir}/p5-config`;
@@ -210,7 +214,16 @@ export async function p5ConfigBackup(cfg: ArchiwareConfig, opts: { confirm: bool
     /* version is informational */
   }
   const script = backupScript({ src, root, stamp, keep: cfg.p5ConfigBackupKeep, version });
-  const r = await hostCommand(cfg, runArgv(root, script), RUN_MS);
+  let r;
+  try {
+    r = await hostCommand(cfg, runArgv(root, script), configBackupTimeoutMs(cfg));
+  } catch (e) {
+    // Timeout: mark the copy FAILED so the next successful run prunes it (best effort), then rethrow.
+    if (e instanceof P5Error && /^host command timed out/.test(e.message)) {
+      await hostCommand(cfg, sh(`touch ${shellQuote(`${root}/${stamp}/FAILED`)}`), 30_000).catch(() => null);
+    }
+    throw e;
+  }
   if (r.rc === 75) throw new P5Error("another p5_config_backup is running (lock held)");
   if (r.rc !== 0) throw new P5Error(`p5_config_backup failed (exit ${r.rc}); the failed copy is marked FAILED, older copies were kept`, r.stderr);
   const copies = await listCopies(cfg);

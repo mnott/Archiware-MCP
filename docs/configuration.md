@@ -84,6 +84,7 @@ Required per mode (`doctor` reports what is missing): all modes need `restUrl`, 
 | `healthPaths` | `[]` | Host paths whose free space `health` checks (`df -P`) |
 | `drKitDir` | `<backupDir>/p5-dr-kit` | Destination of `p5_dr_kit` (docker mode) |
 | `p5ConfigBackupKeep` | 7 | Verified `p5_config_backup` copies kept under `<backupDir>/p5-config` |
+| `configBackupTimeoutHours` | `16` | Hours a `p5_config_backup` run may take before it is killed (nice/ionice make multi-GB copies slow on busy disks); stays below the daily cron interval, `flock -n` already prevents overlap |
 | `p5ConfigDir` | derived | Host path of P5's config folder (holds `customerconfig/` and `index/backup/`). Derived from `logPath` (`<logdir>/../config`) or `<p5Home>/config`. Read-only use |
 
 ## Core keys: governance and mail
