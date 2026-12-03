@@ -91,6 +91,8 @@ export function backupScript(o: { src: string; root: string; stamp: string; keep
     'printf "]}\\n" >> "$D/manifest.json"',
     '( cd "$D" && find . -type f ! -name SHA256SUMS ! -name VERIFIED ! -name FAILED -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c --quiet SHA256SUMS ) || fail "SHA256SUMS verify"',
     'date +%s > "$D/VERIFIED"',
+    // databases damaged at the source are kept as raw copies (see SH_DB_BACKUP_LOOP): the run is still VERIFIED, but say so loudly (cron mail)
+    'if [ -s "$D/corrupt.txt" ]; then n=$(wc -l < "$D/corrupt.txt"); names=$(tr \'\\n\' \' \' < "$D/corrupt.txt"); echo "p5_config_backup WARNING: verified, but $n database(s) damaged at the source: $names" >&2; fi',
     retentionScript(),
     'echo "OK $D $DUR"',
   ].join("\n");
