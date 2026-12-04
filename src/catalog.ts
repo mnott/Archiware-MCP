@@ -865,16 +865,37 @@ export async function catalogSearch(cfg: ArchiwareConfig, pattern: string, opts:
 // restore
 // ---------------------------------------------------------------------------
 
-async function lookup(cfg: ArchiwareConfig, set: string, path: string) {
+/** Row layout of the lookup query: path, size, mtime, tar name, tar path, sha256, unix mtime. */
+export type CatalogRow = string[];
+
+/**
+ * Chooses the catalogue row to restore: only rows of `rel`; with `tarPath` only the row in that tar
+ * (error when that tar does not hold the path); otherwise the newest version (mtime, then tar name, descending).
+ */
+export function pickCatalogRow(rows: CatalogRow[], rel: string, tarPath?: string): CatalogRow {
+  const mine = rows.filter((x) => x[0] === rel);
+  if (tarPath !== undefined) {
+    const r = mine.find((x) => x[4] === tarPath);
+    if (!r) throw new P5Error(`"${rel}" is not in tar ${tarPath}${mine.length ? ` (held by: ${mine.map((x) => x[4]).join(", ")})` : ""}`);
+    return r;
+  }
+  const sorted = [...mine].sort((a, b) => (Number(b[6]) || 0) - (Number(a[6]) || 0) || (b[3] < a[3] ? -1 : b[3] > a[3] ? 1 : 0));
+  if (!sorted[0]) throw new P5Error(`"${rel}" has no catalogue row`);
+  return sorted[0];
+}
+
+async function lookup(cfg: ArchiwareConfig, set: string, path: string, tarPath?: string) {
   const setRow = await sql(cfg, `SELECT id, source_root FROM sets WHERE name=${q(set)}`);
   if (!setRow[0]) throw new P5Error(`no set "${set}" (catalog_sets lists them)`);
   let rel = path.replace(/^\/+/, "");
   const root = setRow[0][1].replace(/^\/+/, "") + "/";
   if (rel.startsWith(root)) rel = rel.slice(root.length);
-  const rows = await sql(cfg, `SELECT e.path, e.size, e.mtime, t.name, t.path, t.sha256 FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.set_id=${setRow[0][0]} AND e.path=${q(rel)} AND BINARY e.path=BINARY ${q(rel)}`);
-  const r = rows.find((x) => x[0] === rel);
-  if (!r) throw new P5Error(`"${rel}" is not in set ${set} (path is relative to ${setRow[0][1]}); use catalog_search`);
-  return { rel, root, size: Number(r[1]), mtime: r[2], tar: r[3], tarPath: r[4], sha256: r[5] };
+  const rows = await sql(cfg, `SELECT e.path, e.size, e.mtime, t.name, t.path, t.sha256, UNIX_TIMESTAMP(e.mtime) FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.set_id=${setRow[0][0]} AND e.path=${q(rel)} AND BINARY e.path=BINARY ${q(rel)}${tarPath !== undefined ? ` AND t.path=${q(tarPath)}` : ""} ORDER BY e.mtime DESC, t.name DESC`);
+  if (!rows.some((x) => x[0] === rel)) {
+    throw new P5Error(tarPath !== undefined ? `"${rel}" is not in tar ${tarPath} of set ${set}; use catalog_search` : `"${rel}" is not in set ${set} (path is relative to ${setRow[0][1]}); use catalog_search`);
+  }
+  const r = pickCatalogRow(rows, rel, tarPath);
+  return { rel, root, size: Number(r[1]), mtime: r[2], unixMtime: Number(r[6]) || 0, tar: r[3], tarPath: r[4], sha256: r[5] };
 }
 
 export const EXTRACT_SCRIPT = String.raw`
@@ -898,10 +919,13 @@ fi
 printf 'OK\t%s\t%s\t%s\n' "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
 `;
 
-export type CatalogRestoreOpts = { set: string; to?: string; confirm: boolean; onConflict?: string; forceSync?: boolean; plan?: string };
+export type CatalogRestoreOpts = { set: string; to?: string; confirm: boolean; onConflict?: string; forceSync?: boolean; plan?: string; tarPath?: string; version?: string };
 
 export async function catalogRestore(cfg: ArchiwareConfig, path: string, opts: CatalogRestoreOpts, progress: Progress = noProgress) {
-  const hit = await lookup(cfg, opts.set, path);
+  const hit = await lookup(cfg, opts.set, path, opts.tarPath);
+  if (opts.version && opts.version !== `${hit.unixMtime}-${hit.size}`) {
+    throw new P5Error(`refusing to restore the wrong version: asked for ${opts.version}, the catalogue row in ${hit.tar} is ${hit.unixMtime}-${hit.size}`);
+  }
   const onDisk = (await filesExist(cfg, [hit.tarPath])).get(hit.tarPath) ?? false;
   const g = beginGuard(cfg, opts);
   const rr = hit.root.replace(/^\/+|\/+$/g, "");
