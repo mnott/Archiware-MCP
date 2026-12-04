@@ -282,7 +282,7 @@ export async function restoreFileVersion(cfg: ArchiwareConfig, path: string, key
     throw new P5Error(`this version is only on a tape outside the library: insert ${loc.barcode ?? "the tape"} (${loc.badge}), run tape_import, then retry`);
   }
   if (loc.kind === "disk-tar" || loc.kind === "tar-on-tape") {
-    const res = await catalogRestore(cfg, path.replace(/^\/+/, ""), { set: loc.set!, to: opts.to, confirm: opts.confirm, onConflict: opts.onConflict, forceSync: opts.forceSync, plan: opts.plan });
+    const res = await catalogRestore(cfg, path.replace(/^\/+/, ""), { set: loc.set!, to: opts.to, confirm: opts.confirm, onConflict: opts.onConflict, forceSync: opts.forceSync, plan: opts.plan, tarPath: loc.tarPath, version: key });
     return { version: key, ...chosen, via: loc.kind, result: res };
   }
   if (loc.kind === "tape-library") {
