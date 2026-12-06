@@ -11,3 +11,4 @@ Run with `npm test` (needs `mysqld` and `mysql` on PATH; the test starts a priva
 | tests/configbackup.test.mjs | c | configBackupTimeoutMs decides how long a p5_config_backup run survives (default 16 h, below the daily cron); a wrong default silently kills runs mid-copy and leaves copies unmarked. Pure unit test of the resolver against {} and an explicit N. |
 | tests/restorepick.test.mjs | a | restore_version picked the wrong tar version |
 | tests/recovery.test.mjs | a | health warned dr kit 643 h old while nightly recovery build at /data-backup/recovery was 13 h old |
+| tests/drives-health.test.mjs | a | health said drives ok, mtx unavailable while kernel had dropped changer and both drives |

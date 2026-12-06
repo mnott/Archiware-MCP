@@ -221,6 +221,15 @@ async function check(name: string, fn: () => Promise<{ level: Level; reason: str
   }
 }
 
+/** Drives verdict: a known jukebox whose changer does not answer mtx is a failure (dropped SAS link/power). */
+export function drivesDecision(devCount: number, jbCount: number, mtx: { drives?: number; slots?: number; driveStates: { full?: boolean }[] }): { level: Level; reason: string } {
+  if (jbCount === 0) return { level: "fail", reason: "no jukebox known to P5" };
+  if (!mtx.drives) {
+    return { level: "fail", reason: `${devCount} devices, ${jbCount} jukebox, library changer does not answer (mtx): check power/SAS link` };
+  }
+  return { level: "ok", reason: `${devCount} devices, ${jbCount} jukebox, library ${mtx.drives} drives/${mtx.slots} slots, loaded: ${mtx.driveStates.filter((d) => d.full).length}` };
+}
+
 export async function health(cfg: ArchiwareConfig): Promise<{ overall: Level; checks: HealthCheck[] }> {
   const q = quick(cfg);
   const checks: HealthCheck[] = [];
@@ -278,9 +287,7 @@ export async function health(cfg: ArchiwareConfig): Promise<{ overall: Level; ch
       const devs = idsOf(await restGet(q, "/rest/v1/general/devices"), "devices");
       const jbs = idsOf(await restGet(q, "/rest/v1/general/jukeboxes"), "jukeboxes");
       const mtx = ops.parseMtx(await mtxStatus(cfg).catch(() => ""));
-      const mtxTxt = mtx.drives ? `, library ${mtx.drives} drives/${mtx.slots} slots, loaded: ${mtx.driveStates.filter((d) => d.full).length}` : ", mtx unavailable";
-      if (jbs.length === 0) return { level: "fail", reason: "no jukebox known to P5" };
-      return { level: "ok", reason: `${devs.length} devices, ${jbs.length} jukebox${mtxTxt}` };
+      return drivesDecision(devs.length, jbs.length, mtx);
     }),
   );
   checks.push(
