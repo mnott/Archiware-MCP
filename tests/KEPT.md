@@ -10,3 +10,4 @@ Run with `npm test` (needs `mysqld` and `mysql` on PATH; the test starts a priva
 | tests/tapelabel.test.mjs | c | tape_label's protocol parser (source /mnt strip, full/incremental, volume membership by label/barcode, totalkbytes/totalfiles, client time) decides which jobs belong to a tape and what is on it; a wrong match silently prints a wrong box label. Fixture is the real protocol of job 13688; pure unit test, no P5. |
 | tests/configbackup.test.mjs | c | configBackupTimeoutMs decides how long a p5_config_backup run survives (default 16 h, below the daily cron); a wrong default silently kills runs mid-copy and leaves copies unmarked. Pure unit test of the resolver against {} and an explicit N. |
 | tests/restorepick.test.mjs | a | restore_version picked the wrong tar version |
+| tests/recovery.test.mjs | a | health warned dr kit 643 h old while nightly recovery build at /data-backup/recovery was 13 h old |

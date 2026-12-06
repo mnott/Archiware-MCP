@@ -334,7 +334,19 @@ export async function health(cfg: ArchiwareConfig): Promise<{ overall: Level; ch
       checks.push({ name: "p5 config backup", level: w ? "warn" : "ok", reason: w ?? `${copies.filter((c) => c.state === "verified").length} verified copies` });
     }
   }
-  if (cfg.backupDir && cfg.mode === "docker") {
+  if (cfg.recoveryDir) {
+    // External nightly recovery build replaces p5_dr_kit: judge BUILT-AT age and the last RESULT line.
+    checks.push(
+      await check("recovery package", async () => {
+        const { recoveryDecision, lastResultLine } = await import("./recovery.js");
+        const st = await hostCommand(cfg, ["stat", "-c", "%Y", `${cfg.recoveryDir}/BUILT-AT`], 20_000);
+        const mtime = st.rc === 0 ? Number(st.stdout.trim()) : NaN;
+        const age = Number.isFinite(mtime) ? (Date.now() - mtime * 1000) / 3600_000 : null;
+        const rr = await hostCommand(cfg, ["tail", "-n", "200", `${cfg.recoveryDir}/check-result.txt`], 20_000);
+        return recoveryDecision(age, rr.rc === 0 ? lastResultLine(rr.stdout) : null);
+      }),
+    );
+  } else if (cfg.backupDir && cfg.mode === "docker") {
     const { drKitCopies, drStaleWarning } = await import("./drkit.js");
     const copies = await drKitCopies(cfg).catch(() => []);
     if (copies.length) {

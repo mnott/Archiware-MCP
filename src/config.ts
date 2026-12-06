@@ -90,6 +90,8 @@ export interface ArchiwareConfig {
   mailSilenceDays: number;
   /** Optional override of the p5_dr_kit destination (default <backupDir>/p5-dr-kit). */
   drKitDir: string;
+  /** Directory of an external nightly recovery build (BUILT-AT, check-result.txt). When set, health checks it instead of p5_dr_kit. */
+  recoveryDir: string;
   /** How many verified p5_config_backup copies to keep under <backupDir>/p5-config. Default 7. */
   p5ConfigBackupKeep: number;
   /** Hours a p5_config_backup run may take before it is killed (nice/ionice make it slow on busy disks). Default 16, stays below the daily cron interval. */
@@ -155,6 +157,7 @@ export const DEFAULT_CONFIG: ArchiwareConfig = {
   operatorMail: "",
   mailSilenceDays: 3,
   drKitDir: "",
+  recoveryDir: "",
   p5ConfigBackupKeep: 7,
   configBackupTimeoutHours: 16,
   governanceMonths: 3,
@@ -226,6 +229,7 @@ export function buildConfig(file: Partial<ArchiwareConfig>): ArchiwareConfig {
     operatorMail: file.operatorMail ?? DEFAULT_CONFIG.operatorMail,
     mailSilenceDays: file.mailSilenceDays ?? DEFAULT_CONFIG.mailSilenceDays,
     drKitDir: trimSlash(file.drKitDir ?? DEFAULT_CONFIG.drKitDir),
+    recoveryDir: trimSlash(file.recoveryDir ?? DEFAULT_CONFIG.recoveryDir),
     p5ConfigBackupKeep: file.p5ConfigBackupKeep ?? DEFAULT_CONFIG.p5ConfigBackupKeep,
     configBackupTimeoutHours: file.configBackupTimeoutHours ?? DEFAULT_CONFIG.configBackupTimeoutHours,
     governanceMonths: file.governanceMonths ?? DEFAULT_CONFIG.governanceMonths,
