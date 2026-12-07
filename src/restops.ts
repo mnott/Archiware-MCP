@@ -221,6 +221,14 @@ async function check(name: string, fn: () => Promise<{ level: Level; reason: str
   }
 }
 
+/** Cleaning verdict: drives fenced on purpose (retired) do not warn. */
+export function cleaningDecision(flagged: string[], retired: string[]): { level: Level; reason: string } {
+  const open = flagged.filter((d) => !retired.includes(d));
+  if (open.length) return { level: "warn", reason: `cleaning flag set on ${open.join(", ")}` };
+  const fenced = flagged.filter((d) => retired.includes(d));
+  return { level: "ok", reason: fenced.length ? `no drive flagged for cleaning (retired: ${fenced.join(", ")})` : "no drive flagged for cleaning" };
+}
+
 /** Drives verdict: a known jukebox whose changer does not answer mtx is a failure (dropped SAS link/power). */
 export function drivesDecision(devCount: number, jbCount: number, mtx: { drives?: number; slots?: number; driveStates: { full?: boolean }[] }): { level: Level; reason: string } {
   if (jbCount === 0) return { level: "fail", reason: "no jukebox known to P5" };
@@ -298,7 +306,7 @@ export async function health(cfg: ArchiwareConfig): Promise<{ overall: Level; ch
         const x = (await restGet(q, `/rest/v1/general/devices/${enc(d)}`)) as Obj;
         if (x.cleaning === true || x.cleaning === 1 || x.cleaning === "1") flagged.push(d);
       }
-      return flagged.length ? { level: "warn", reason: `cleaning flag set on ${flagged.join(", ")}` } : { level: "ok", reason: "no drive flagged for cleaning" };
+      return cleaningDecision(flagged, cfg.retiredDrives);
     }),
   );
   for (const p of cfg.healthPaths) {

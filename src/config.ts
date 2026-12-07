@@ -92,6 +92,8 @@ export interface ArchiwareConfig {
   drKitDir: string;
   /** Directory of an external nightly recovery build (BUILT-AT, check-result.txt). When set, health checks it instead of p5_dr_kit. */
   recoveryDir: string;
+  /** Drives deliberately fenced with `cleaning 1` (e.g. broken); health does not warn about them. */
+  retiredDrives: string[];
   /** How many verified p5_config_backup copies to keep under <backupDir>/p5-config. Default 7. */
   p5ConfigBackupKeep: number;
   /** Hours a p5_config_backup run may take before it is killed (nice/ionice make it slow on busy disks). Default 16, stays below the daily cron interval. */
@@ -158,6 +160,7 @@ export const DEFAULT_CONFIG: ArchiwareConfig = {
   mailSilenceDays: 3,
   drKitDir: "",
   recoveryDir: "",
+  retiredDrives: [],
   p5ConfigBackupKeep: 7,
   configBackupTimeoutHours: 16,
   governanceMonths: 3,
@@ -230,6 +233,7 @@ export function buildConfig(file: Partial<ArchiwareConfig>): ArchiwareConfig {
     mailSilenceDays: file.mailSilenceDays ?? DEFAULT_CONFIG.mailSilenceDays,
     drKitDir: trimSlash(file.drKitDir ?? DEFAULT_CONFIG.drKitDir),
     recoveryDir: trimSlash(file.recoveryDir ?? DEFAULT_CONFIG.recoveryDir),
+    retiredDrives: file.retiredDrives ?? DEFAULT_CONFIG.retiredDrives,
     p5ConfigBackupKeep: file.p5ConfigBackupKeep ?? DEFAULT_CONFIG.p5ConfigBackupKeep,
     configBackupTimeoutHours: file.configBackupTimeoutHours ?? DEFAULT_CONFIG.configBackupTimeoutHours,
     governanceMonths: file.governanceMonths ?? DEFAULT_CONFIG.governanceMonths,

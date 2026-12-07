@@ -12,3 +12,4 @@ Run with `npm test` (needs `mysqld` and `mysql` on PATH; the test starts a priva
 | tests/restorepick.test.mjs | a | restore_version picked the wrong tar version |
 | tests/recovery.test.mjs | a | health warned dr kit 643 h old while nightly recovery build at /data-backup/recovery was 13 h old |
 | tests/drives-health.test.mjs | a | health said drives ok, mtx unavailable while kernel had dropped changer and both drives |
+| tests/cleaning-health.test.mjs | a | health 2026-12-07: WARN cleaning flag set on sg7 although sg7 (broken LTO-6) is fenced on purpose |
