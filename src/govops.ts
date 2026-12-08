@@ -631,6 +631,44 @@ export function overlaps(runs: Run[], key: (r: Run) => string | null, limit = (_
   return out;
 }
 
+const QUEUE_SCRIPT = `set r {}; foreach i [Job names] {lappend r "$i [Job $i resourcename] [Job $i runat]"}; join $r ";"`;
+const QUEUE_TOLERANCE_MS = 5 * 60_000;
+
+export interface QueuedJob {
+  job: string;
+  task: string;
+  runAt: number;
+}
+
+/** Output of QUEUE_SCRIPT: one "<job> <task> <epoch>" entry per scheduled job, joined by ";". */
+export function parseQueue(raw: string): QueuedJob[] {
+  const out: QueuedJob[] = [];
+  for (const line of raw.split(/[;\n]/)) {
+    const m = line.trim().match(/^(\S+)\s+(\S+)\s+(\d+)$/);
+    if (m) out.push({ job: m[1], task: m[2], runAt: Number(m[3]) });
+  }
+  return out;
+}
+
+/** Marks the earliest forecast run per (plan, event) as queued or not (null = not checked). P5 queues only the next run per event, so later runs are never warned about. */
+export function queueCheck(runs: Run[], plans: PlanM[], queue: QueuedJob[]): { queued: (boolean | null)[]; warnings: string[] } {
+  const first = new Map<string, number>();
+  for (const r of runs) {
+    const k = `${r.planId}\u0000${r.event}`;
+    const t = r.start.getTime();
+    if (!first.has(k) || t < first.get(k)!) first.set(k, t);
+  }
+  const warnings: string[] = [];
+  const queued = runs.map((r) => {
+    if (r.start.getTime() !== first.get(`${r.planId}\u0000${r.event}`)) return null;
+    const tasks = new Set(plans.find((p) => p.id === r.planId)?.tasks.map((t) => t.id) ?? []);
+    const hit = queue.some((j) => tasks.has(j.task) && Math.abs(j.runAt * 1000 - r.start.getTime()) <= QUEUE_TOLERANCE_MS);
+    if (!hit) warnings.push(`${r.plan}: run ${dayStr(r.start)} ${hhmm(r.start)} not in P5's queue (no scheduled job) - P5 will not start it; restart P5 or re-save the plan`);
+    return hit;
+  });
+  return { queued, warnings };
+}
+
 export async function scheduleCheck(cfg: ArchiwareConfig, opts: { days?: number } = {}) {
   const days = opts.days ?? 7;
   const now = new Date();
@@ -697,14 +735,24 @@ export async function scheduleCheck(cfg: ArchiwareConfig, opts: { days?: number 
     const pl = pools.get(r.pool);
     if (!pl || pl.appendableInLibrary === 0) warnings.push(`${fmt(r)}: pool ${r.pool} has no appendable tape in the library`);
   }
+  let queued: (boolean | null)[] | null = null;
+  try {
+    const [q] = await nsdchatCalls(cfg, [[QUEUE_SCRIPT]], 120_000);
+    if (q.rc !== 0) throw new P5Error(q.out.slice(0, 200));
+    const qc = queueCheck(runs, plans, parseQueue(q.out));
+    queued = qc.queued;
+    warnings.push(...qc.warnings);
+  } catch (e) {
+    warnings.push(`could not read P5 queue: ${e instanceof Error ? e.message : String(e)}`);
+  }
   const uniq = [...new Set(warnings)];
   return {
     from: now.toISOString(),
     days,
     windowOfRestart: window,
-    runs: runs.map((r) => ({ start: `${dayStr(r.start)} ${hhmm(r.start)}`, end: `${dayStr(r.end)} ${hhmm(r.end)}`, plan: r.plan, event: r.event, pool: r.pool, driveGeneration: r.gen, expectedMinutes: r.durationMin, durationFromHistory: r.durationKnown })),
+    runs: runs.map((r, i) => ({ ...(queued ? { queued: queued[i] } : {}), start: `${dayStr(r.start)} ${hhmm(r.start)}`, end: `${dayStr(r.end)} ${hhmm(r.end)}`, plan: r.plan, event: r.event, pool: r.pool, driveGeneration: r.gen, expectedMinutes: r.durationMin, durationFromHistory: r.durationKnown })),
     warnings: uniq,
-    note: "Expected duration = median of the event's past runs (from the backup index snapshot table; 60 min assumed when there is none). Pending jobs already queued are not part of this forecast.",
+    note: "Expected duration = median of the event's past runs (from the backup index snapshot table; 60 min assumed when there is none). Runs are compared with P5's scheduled jobs (queued true/false); P5 queues only the next run per event, so later runs are not warned about.",
   };
 }
 

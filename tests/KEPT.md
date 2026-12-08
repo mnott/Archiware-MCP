@@ -13,3 +13,4 @@ Run with `npm test` (needs `mysqld` and `mysql` on PATH; the test starts a priva
 | tests/recovery.test.mjs | a | health warned dr kit 643 h old while nightly recovery build at /data-backup/recovery was 13 h old |
 | tests/drives-health.test.mjs | a | health said drives ok, mtx unavailable while kernel had dropped changer and both drives |
 | tests/cleaning-health.test.mjs | a | health 2026-12-07: WARN cleaning flag set on sg7 although sg7 (broken LTO-6) is fenced on purpose |
+| tests/schedule-queue.test.mjs | a | 2026-12-08: after disable/enable of plan 10024, P5 had no scheduled jobs for Daily tasks 10079-10106; schedule_check still listed Daily 03:00; the run never started |
