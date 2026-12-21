@@ -86,7 +86,7 @@ const SET_WINNER = `e.deleted=0 AND ${TAR_VIS("t")} AND NOT EXISTS (SELECT 1 FRO
 
 const nowS = (): number => Math.floor(Date.now() / 1000);
 
-async function dirId(query: Query, path: string): Promise<number | null> {
+export async function dirId(query: Query, path: string): Promise<number | null> {
   const r = await query(`SELECT id FROM dirs WHERE h=${HASH}`, [path]);
   return r.length ? num(r[0].id) : null;
 }
@@ -426,4 +426,81 @@ export async function folderSources(query: Query, view: View, at: number | null,
     }
   }
   return out;
+}
+
+// ------------------------------------------------------------------ folder -> tars of the page (location markers of folder rows)
+
+/** One (child directory, tar) pair of the rows of `childTarsSql`. */
+export type ChildTarRow = { dir_id: number; tid: number };
+/** The distinct tars holding the visible files below one child folder. */
+export type ChildTars = { tarIds: number[]; unknown: boolean };
+
+/**
+ * The visible set entries of one page as (dir_id, tar_id) pairs of the WINNERS only (newest version per dir+basename,
+ * deleted hidden). One query per page; `childTars` groups them.
+ */
+export function winnerTarsSql(sid: number, at: number): { sql: string; params: unknown[] } {
+  return {
+    sql: `SELECT x.dir_id AS dir_id, x.tid AS tid FROM (SELECT e.dir_id AS dir_id, t.id AS tid, e.deleted AS del, ROW_NUMBER() OVER (PARTITION BY e.dir_id, e.basename ORDER BY t.packed_at DESC, t.id DESC) AS rn FROM entries e JOIN tars t ON t.id=e.tar_id WHERE e.set_id=? AND ${TAR_VIS("t")}) x WHERE x.rn=1 AND x.del=0`,
+    params: [sid, at, at],
+  };
+}
+
+/**
+ * Roll winner rows up to the child directories of the page: one query per level walks `dirs.parent_id` upwards (the same
+ * scratch-table roll-up as src/presence.ts — a recursive derived table explodes combinatorially in MariaDB). Stops when no
+ * row reaches a wanted child or after 24 levels; returns (child dir id, tar id) pairs.
+ */
+export async function rollupToChildren(query: Query, winnerRows: ChildTarRow[], childIds: number[]): Promise<ChildTarRow[]> {
+  if (!winnerRows.length || !childIds.length) return [];
+  const ins = (rows: ChildTarRow[]): string => rows.map((r) => `(${num(r.dir_id)},${num(r.tid)},${num(r.dir_id)})`).join(","); // anc starts at the entry's own directory
+  // scratch table of the roll-up (same pattern as dir_presence_work in src/presence.ts): recreated per run, dropped at the end;
+  // catalog_ro has no CREATE right, so the caller falls back to "?" markers when this fails
+  await query("DROP TABLE IF EXISTS dir_roll", []);
+  await query(`CREATE TABLE dir_roll (leaf BIGINT UNSIGNED NOT NULL, tid BIGINT UNSIGNED NOT NULL, anc BIGINT UNSIGNED NOT NULL, KEY ix_leaf (leaf), KEY ix_anc (anc)) ENGINE=InnoDB`, []);
+  const out: ChildTarRow[] = [];
+  try {
+    for (let i = 0; i < winnerRows.length; i += CHUNK) {
+      // values are integers from the catalogue (num()); no quoting needed, chunked to keep statements small
+      const chunk = winnerRows.slice(i, i + CHUNK);
+      await query(`INSERT INTO dir_roll(leaf,tid,anc) VALUES ${ins(chunk)}`, []);
+    }
+    const want = marks(childIds.length);
+    for (let lvl = 0; lvl < 24; lvl++) {
+      await query(`INSERT IGNORE INTO dir_roll(leaf,tid,anc) SELECT r.leaf, r.tid, d.parent_id FROM dir_roll r JOIN dirs d ON d.id=r.anc WHERE d.parent_id IS NOT NULL AND d.parent_id<>d.id`, []);
+      const rows = (await query(`SELECT DISTINCT r.anc AS dir_id, r.tid AS tid FROM dir_roll r WHERE r.anc IN (${want})`, childIds)) as ChildTarRow[];
+      out.push(...rows);
+      await query(`DELETE FROM dir_roll WHERE anc IN (${want})`, childIds);
+      const left = (await query("SELECT COUNT(*) AS c FROM dir_roll", []))[0];
+      if (!num(left?.c)) break;
+    }
+  } finally {
+    await query("DROP TABLE IF EXISTS dir_roll", []);
+  }
+  return out;
+}
+
+/** Group (child dir, tar) rows by child directory. */
+export function childTars(rows: ChildTarRow[]): Map<number, ChildTars> {
+  const out = new Map<number, ChildTars>();
+  for (const r of rows) {
+    const id = num(r.dir_id);
+    const cur = out.get(id) ?? { tarIds: [] as number[], unknown: false };
+    if (!cur.tarIds.includes(num(r.tid))) cur.tarIds.push(num(r.tid));
+    if (cur.tarIds.length > 20) cur.unknown = true;
+    out.set(id, cur);
+  }
+  return out;
+}
+
+/** The child directory ids of `viewDir` of every member (same directories the folder rows of pageDir show). */
+export async function childDirIds(query: Query, view: View, viewDir: string): Promise<number[]> {
+  const dir = viewDir.replace(/^\/+|\/+$/g, "");
+  const ids: number[] = [];
+  for (const m of view.members) {
+    const id = await dirId(query, memberDir(m.prefix, dir));
+    if (id === null) continue;
+    for (const r of await query("SELECT id FROM dirs WHERE parent_id=? AND id<>?", [id, id])) ids.push(num(r.id));
+  }
+  return [...new Set(ids)];
 }

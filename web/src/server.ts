@@ -12,8 +12,9 @@ import { request as httpsRequest } from "node:https";
 import type { TLSSocket } from "node:tls";
 import { DatabaseSync } from "node:sqlite";
 import mysql from "mysql2/promise";
-import { backupPoints, pageDir, statFile, folderSources, searchView, MAX_SEARCH, type Query, type View, type ViewFile } from "./explore.js";
+import { backupPoints, pageDir, statFile, folderSources, searchView, winnerTarsSql, rollupToChildren, childTars, childDirIds, memberDir, dirId, MAX_SEARCH, type Query, type View, type ViewFile } from "./explore.js";
 import { EXPLORE_CSS, EXPLORE_JS } from "./exploreclient.js";
+import { fileMark, folderMark, p5FolderMark, folderRestoreHint, inLibrary, type Mark, type VolLike } from "./mark.js";
 
 // ---------------------------------------------------------------- config
 
@@ -265,16 +266,44 @@ interface TapeResult {
   staleMinutes?: number;
 }
 
-/** Which tape holds this tar (index + volumes), cached; an expired entry is served, marked stale, when P5 fails. */
+/** Small in-process LRU over tapeVersions results (10 min TTL): the same tar is asked by the file rows, the folder rows and the restore plan. */
+const TAPE_LRU_MS = 10 * 60_000;
+const tapeLru = new Map<string, { at: number; r: TapeResult }>();
+function lruGet(key: string): TapeResult | undefined {
+  const e = tapeLru.get(key);
+  if (!e) return undefined;
+  if (Date.now() - e.at > TAPE_LRU_MS) {
+    tapeLru.delete(key);
+    return undefined;
+  }
+  tapeLru.delete(key);
+  tapeLru.set(key, e); // refresh recency
+  return e.r;
+}
+function lruPut(key: string, r: TapeResult): void {
+  if (tapeLru.size >= 500) for (const k of tapeLru.keys()) {
+    tapeLru.delete(k);
+    break;
+  }
+  tapeLru.set(key, { at: Date.now(), r });
+}
+
+/** Which tape holds this tar (index + volumes), cached (p5_cache plus a 10 min in-process LRU); an expired entry is served, marked stale, when P5 fails. */
 async function tapeVersions(tarHostPath: string): Promise<TapeResult> {
   const p5Path = cfg.packRootP5 && tarHostPath.startsWith(`${cfg.packRoot}/`) ? cfg.packRootP5 + tarHostPath.slice(cfg.packRoot.length) : tarHostPath;
+  const key = `web:tape:${createHash("sha1").update(p5Path).digest("hex")}`;
+  const hot = lruGet(key);
+  if (hot) return hot;
+  let r: TapeResult;
   try {
-    const r = await getOrFetch<{ versions: TapeVersion[]; stale: boolean }>(`web:tape:${createHash("sha1").update(p5Path).digest("hex")}`, () => tapeLookup(p5Path));
-    const stale = r.cache === "stale" || r.value.stale;
-    return { versions: r.value.versions, ...(stale ? { staleMinutes: Math.round((r.ageS ?? 0) / 60) } : {}) };
+    const c = await getOrFetch<{ versions: TapeVersion[]; stale: boolean }>(key, () => tapeLookup(p5Path));
+    const stale = c.cache === "stale" || c.value.stale;
+    r = { versions: c.value.versions, ...(stale ? { staleMinutes: Math.round((c.ageS ?? 0) / 60) } : {}) };
   } catch (e) {
-    return { versions: [], error: (e as Error).message };
+    r = { versions: [], error: (e as Error).message };
   }
+  lruPut(key, r);
+  return r;
 }
 
 /** The uncached lookup; throws when the index or P5 cannot be read. */
@@ -452,20 +481,18 @@ async function findFileWeb(pattern: string, under: string, limit: number): Promi
   const [uc2, up2] = underClause(fullExpr);
   const [tr] = await pool.query(`SELECT ${fullExpr} AS full, e.size, UNIX_TIMESTAMP(e.mtime) AS mt, t.name AS tname, t.path AS tpath FROM entries e JOIN sets s ON s.id=e.set_id JOIN tars t ON t.id=e.tar_id WHERE e.basename LIKE ? AND ${uc2} AND ${fullExpr} LIKE ? ORDER BY full LIMIT ${limit * 10}`, [likeOf(base), ...up2, fullLike]);
   const tarRows = tr as { full: string; size: number; mt: number | null; tname: string; tpath: string }[];
+  // tape lookups for every distinct tar of the page (cap 30), not only the tars off disk: an on-disk tar is often on tape too
   const tape = new Map<string, TapeResult>();
-  for (const tp of [...new Set(tarRows.map((r) => r.tpath))].filter((p) => !onDisk(p)).slice(0, 30)) tape.set(tp, await tapeVersions(tp));
+  for (const [tp, vs] of await tapesOf(tarRows.map((r) => r.tpath), 30)) tape.set(tp, { versions: vs === null ? [] : [{ date: "", level: "", volumes: vs }] });
   for (const r of tarRows) {
     const path = r.full.replace(/\/{2,}/g, "/");
     if (byPath.size >= limit && !byPath.has(path)) continue;
     const mtime = Number(r.mt) || 0;
-    if (onDisk(r.tpath)) {
-      add(path, mtime, Number(r.size), { rank: 1, badge: `on disk (${r.tname})`, cls: "ok" });
-      continue;
-    }
+    if (onDisk(r.tpath)) add(path, mtime, Number(r.size), { rank: 1, badge: `on disk (${r.tname})`, cls: "ok" });
     const t = tape.get(r.tpath);
     const vs = t?.versions.flatMap((v) => v.volumes) ?? [];
     if (!t || vs.length === 0) {
-      add(path, mtime, Number(r.size), null);
+      if (!onDisk(r.tpath)) add(path, mtime, Number(r.size), null);
       continue;
     }
     const inLib = vs.some((x) => /slot|drive/.test(x.where) && !/not in/.test(x.where));
@@ -580,34 +607,73 @@ function parseAt(v: string): number | null {
 }
 const stampS = (unix: number): string => new Date(unix * 1000).toISOString().replace("T", " ").slice(0, 19);
 
-interface Mark {
-  text: string;
-  cls: "ok" | "warn" | "bad";
-  kind: "disk" | "tape" | "offline" | "none";
-  codes: string[];
+/** volumes of P5 pids of one client (addrs.db, cached per pid set); empty when the index is not mounted. */
+async function p5VolumesOf(client: string, pids: number[]): Promise<Record<string, string[]>> {
+  const addrDb = `${cfg.indexDir}/bsx_${client}/addrs.db`;
+  if (!existsSync(addrDb)) return {};
+  try {
+    return (await getOrFetch<Record<string, string[]>>(`web:p5pids:${createHash("sha1").update(`${client}|${pids.join(",")}`).digest("hex")}`, async () => {
+      const a = new DatabaseSync(`file:${addrDb}?immutable=1`, { readOnly: true });
+      try {
+        const r: Record<string, string[]> = {};
+        const st = a.prepare("select distinct volid from addresses where id=? and etime=2147483647");
+        for (const pid of pids) r[String(pid)] = (st.all(pid) as { volid: number | string }[]).map((x) => String(x.volid));
+        return r;
+      } finally {
+        a.close();
+      }
+    })).value;
+  } catch {
+    return {};
+  }
 }
 
-/** Location markers of the files of one page: set entries by their tar (disk, else tape; at most 30 tars looked up), P5 rows by pid in addrs.db. */
+/** Tape volumes of every distinct tar of one page: at most `cap` lookups that miss the in-process LRU (cached ones are cheap and uncapped); null beyond the cap. */
+async function tapesOf(tarPaths: string[], cap: number): Promise<Map<string, VolLike[] | null>> {
+  const out = new Map<string, VolLike[] | null>();
+  let looked = 0;
+  for (const tp of [...new Set(tarPaths)]) {
+    if (!lruHas(tp) && looked >= cap) {
+      out.set(tp, null);
+      continue;
+    }
+    if (!lruHas(tp)) looked++;
+    const r = await tapeVersions(tp);
+    out.set(tp, r.error ? [] : r.versions.flatMap((v) => v.volumes));
+  }
+  return out;
+}
+
+/** Whether the in-process LRU can answer this tar without a lookup (it does not count against the page cap). */
+function lruHas(tarHostPath: string): boolean {
+  const p5Path = cfg.packRootP5 && tarHostPath.startsWith(`${cfg.packRoot}/`) ? cfg.packRootP5 + tarHostPath.slice(cfg.packRoot.length) : tarHostPath;
+  return lruGet(`web:tape:${createHash("sha1").update(p5Path).digest("hex")}`) !== undefined;
+}
+
+/** All volume ids of the live P5 versions below member directory `mpath` (addrs.db, cached). */
+async function p5FolderPids(client: string, mpath: string, at: number): Promise<string[]> {
+  try {
+    const rows = await exploreQuery(
+      mpath === "" || mpath === "/"
+        ? "SELECT DISTINCT f.pid AS pid FROM dirs d JOIN p5_files f ON f.dir_id=d.id WHERE f.client=? AND f.type<>1 AND f.btime<=? AND (f.dtime=0 OR f.dtime>?)"
+        : "SELECT DISTINCT f.pid AS pid FROM dirs d JOIN p5_files f ON f.dir_id=d.id WHERE d.path>=? AND d.path<CONCAT(?,'0') AND (d.path=? OR d.path LIKE ?) AND f.client=? AND f.type<>1 AND f.btime<=? AND (f.dtime=0 OR f.dtime>?)",
+      mpath === "" || mpath === "/" ? [client, at, at] : [mpath, mpath, mpath, `${escLike(mpath)}/%`, client, at, at],
+    );
+    const pids = (rows as { pid: number }[]).map((r) => Number(r.pid)).filter((n) => n > 0);
+    const volsOf = await p5VolumesOf(client, pids);
+    return [...new Set(Object.values(volsOf).flat())];
+  } catch {
+    return [];
+  }
+}
+
+/** Location markers of the files of one page: set entries by their tar — every location (disk and/or tape), at most 30 tape lookups per page — P5 rows by pid in addrs.db. */
 async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
   const out = new Map<ViewFile, Mark>();
-  const tapeMark = (vs: TapeVersion[]["length"] extends never ? never : { barcode: string; label: string; where: string }[]): Mark => {
-    if (vs.length === 0) return { text: "no copy known", cls: "warn", kind: "none", codes: [] };
-    const inLib = vs.some((x) => /slot|drive/.test(x.where) && !/not in/.test(x.where));
-    const codes = [...new Set(vs.map((x) => x.barcode || x.label))].join(", ");
-    const cl = [...new Set(vs.map((x) => x.barcode || x.label))];
-    return inLib ? { text: `tape in library: ${codes}`, cls: "ok", kind: "tape", codes: cl } : { text: `tape offline: ${codes}`, cls: "bad", kind: "offline", codes: cl };
-  };
-  const tars = new Map<string, Mark>();
-  let looked = 0;
+  const tars = await tapesOf(files.filter((f) => f.source.kind === "set").map((f) => (f.source as { tarPath: string }).tarPath), 30);
   for (const f of files) {
     if (f.source.kind !== "set") continue;
-    const tp = f.source.tarPath;
-    if (!tars.has(tp)) {
-      if (onDisk(tp)) tars.set(tp, { text: "on disk", cls: "ok", kind: "disk", codes: [] });
-      else if (looked++ < 30) tars.set(tp, tapeMark((await tapeVersions(tp)).versions.flatMap((v) => v.volumes)));
-      else tars.set(tp, { text: "tape ?", cls: "warn", kind: "none", codes: [] });
-    }
-    out.set(f, tars.get(tp)!);
+    out.set(f, fileMark(onDisk(f.source.tarPath), tars.get(f.source.tarPath) ?? null));
   }
   const byClient = new Map<string, ViewFile[]>();
   for (const f of files) if (f.source.kind === "p5") byClient.set(f.source.client, [...(byClient.get(f.source.client) ?? []), f]);
@@ -618,32 +684,65 @@ async function fileMarks(files: ViewFile[]): Promise<Map<ViewFile, Mark>> {
   } catch {
     vols = null;
   }
+  const volLike = (id: string): VolLike => ({ barcode: vols?.get(id)?.barcode ?? "", label: vols?.get(id)?.label ?? `volume ${id}`, where: vols?.get(id) ? whereText(vols.get(id)) : "not in library" });
   for (const [client, fs] of byClient) {
     const pids = [...new Set(fs.map((f) => (f.source as { pid: number }).pid))].sort((a, b) => a - b);
-    const addrDb = `${cfg.indexDir}/bsx_${client}/addrs.db`;
-    let volsOf: Record<string, string[]> = {};
-    if (existsSync(addrDb)) {
-      try {
-        volsOf = (await getOrFetch<Record<string, string[]>>(`web:p5pids:${createHash("sha1").update(`${client}|${pids.join(",")}`).digest("hex")}`, async () => {
-          const a = new DatabaseSync(`file:${addrDb}?immutable=1`, { readOnly: true });
-          try {
-            const r: Record<string, string[]> = {};
-            const st = a.prepare("select distinct volid from addresses where id=? and etime=2147483647");
-            for (const pid of pids) r[String(pid)] = (st.all(pid) as { volid: number | string }[]).map((x) => String(x.volid));
-            return r;
-          } finally {
-            a.close();
-          }
-        })).value;
-      } catch {
-        volsOf = {};
-      }
-    }
-    for (const f of fs) {
-      const ids = volsOf[String((f.source as { pid: number }).pid)] ?? [];
-      out.set(f, tapeMark(ids.map((id) => ({ barcode: vols?.get(id)?.barcode ?? "", label: vols?.get(id)?.label ?? `volume ${id}`, where: vols?.get(id) ? whereText(vols.get(id)) : "not in library" }))));
+    const volsOf = await p5VolumesOf(client, pids);
+    for (const f of fs) out.set(f, fileMark(false, (volsOf[String((f.source as { pid: number }).pid)] ?? []).map(volLike)));
+  }
+  return out;
+}
+
+/** Aggregate location markers of the folder rows of one page: distinct tars per child directory (one SQL query per member set), tape lookups from the same cap of 30 the files use. `used` is how many lookups the file rows already spent; the page never exceeds 30 in total. */
+async function folderMarksOf(view: View, at: number, dir: string, folders: { name: string }[], used: number): Promise<Map<string, Mark>> {
+  const out = new Map<string, Mark>();
+  if (!folders.length) return out;
+  const childIds = await childDirIds(exploreQuery, view, dir);
+  if (!childIds.length) return out;
+  // dir id -> view folder name (children of this directory in every member)
+  const nameOf = new Map<number, string>();
+  for (const m of view.members) {
+    const id = await dirId(exploreQuery, memberDir(m.prefix, dir));
+    if (id === null) continue;
+    for (const r of (await exploreQuery("SELECT id, path FROM dirs WHERE parent_id=? AND id<>?", [id, id])) as { id: number; path: string }[]) {
+      const n = String(r.path).slice(String(r.path).lastIndexOf("/") + 1);
+      if (folders.some((f) => f.name === n)) nameOf.set(Number(r.id), n);
     }
   }
+  // winners per member set (one query each), rolled up to the children in one pass per level; without CREATE right the roll-up
+  // is unavailable and every folder shows "?" instead of a wrong answer
+  let rows: { dir_id: number; tid: number }[] = [];
+  try {
+    for (const m of view.members) {
+      if (m.source !== "set") continue;
+      const s = await exploreQuery("SELECT id FROM sets WHERE name=?", [m.set]);
+      if (!s.length) continue;
+      const q = winnerTarsSql(Number(s[0].id), at);
+      rows.push(...(await rollupToChildren(exploreQuery, (await exploreQuery(q.sql, q.params)) as { dir_id: number; tid: number }[], childIds)));
+    }
+  } catch {
+    rows = [];
+    for (const f of folders) out.set(f.name, { text: "?", cls: "warn", kind: "none", codes: [] });
+    return out;
+  }
+  const grouped = childTars(rows);
+  // tar id -> host path of every tar in the groups
+  const allTids = [...new Set([...grouped.values()].flatMap((g) => g.tarIds))];
+  const tpath = new Map<number, string>();
+  for (let i = 0; i < allTids.length; i += 500) {
+    const chunk = allTids.slice(i, i + 500);
+    for (const r of (await exploreQuery(`SELECT id, path FROM tars WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk)) as { id: number; path: string }[]) tpath.set(Number(r.id), String(r.path));
+  }
+  // the page cap is shared with the file rows; disk tars are looked up first so the tape answers go to the off-disk ones
+  const paths = [...new Set([...tpath.values()])].sort((a, b) => Number(onDisk(b)) - Number(onDisk(a)));
+  const tapes = await tapesOf(paths, Math.max(0, 30 - used));
+  for (const [dirId, g] of grouped) {
+    const name = nameOf.get(dirId);
+    if (!name || out.has(name)) continue;
+    out.set(name, folderMark([...g.tarIds.map((tid) => ({ disk: onDisk(tpath.get(tid) ?? ""), taped: tapes.get(tpath.get(tid) ?? "") ?? null })), ...(g.unknown ? [{ disk: false, taped: null as VolLike[] | null }] : [])]));
+  }
+  // folders without set rows in a view that has P5 members: a P5 backup is tape-only by nature
+  if (view.members.some((m) => m.source === "p5")) for (const f of folders) if (!out.has(f.name)) out.set(f.name, p5FolderMark([]));
   return out;
 }
 
@@ -750,12 +849,11 @@ function shell(title: string, active: string, nSel: number, content: string, sid
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} - Catalogue</title><style>${CSS}${EXPLORE_CSS}</style></head><body><div class="top"><b>Archive catalogue</b><a href="./">Search</a><a href="explore" class="on">Browse</a><a href="sets">Sets</a><span class="sp"></span>${p5}<a href="logout">Log out</a></div><div class="app">${side}<div class="main">${content}</div></div><script src="explore.js"></script></body></html>`;
 }
 
+/** Short badge of a location marker; the full text ("disk + tape (BPE401, P0007SL9)") is the tooltip. */
 const whereBadge = (m: Mark | undefined): string => {
   if (!m) return "";
-  if (m.kind === "disk") return `<span class="w disk">disk</span>`;
-  if (m.kind === "tape") return `<span class="w tape" title="${esc(m.text)}">tape</span>`;
-  if (m.kind === "offline") return `<span class="w off" title="${esc(m.text)}">offline ${esc(m.codes.join(", "))}</span>`;
-  return `<span class="w" title="${esc(m.text)}">?</span>`;
+  const short = m.kind === "disk+tape" ? "disk + tape" : m.kind === "disk" ? "disk" : m.kind === "tape" ? "tape" : m.kind === "offline" ? `offline ${m.codes.join(", ")}` : "?";
+  return `<span class="w ${m.kind === "disk+tape" ? "dt" : m.kind === "disk" ? "disk" : m.kind === "tape" ? "tape" : m.kind === "offline" ? "off" : ""}" title="${esc(m.text)}">${esc(short)}</span>`;
 };
 
 async function explorePage(u: URL, session: string): Promise<string> {
@@ -777,6 +875,8 @@ async function explorePage(u: URL, session: string): Promise<string> {
 
   let folders: { name: string }[] = [];
   let files: ViewFile[] = [];
+  let fmarks = new Map<ViewFile, Mark>();
+  let dmarks = new Map<string, Mark>();
   let hasNext = false;
   let cut = false;
   if (c.q) {
@@ -784,18 +884,21 @@ async function explorePage(u: URL, session: string): Promise<string> {
     const key = (f: ViewFile) => (c.sort === "size" ? f.size : c.sort === "mtime" ? f.mtime : f.path.toLowerCase());
     files = [...r.files].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0) * (c.desc ? -1 : 1));
     cut = r.truncated;
+    fmarks = await fileMarks(files);
   } else {
     const r = await pageDir(exploreQuery, view, c.at, c.dir, { sort: c.sort, desc: c.desc, offset: (c.pageNo - 1) * ITEMS_PER_PAGE, limit: ITEMS_PER_PAGE });
     folders = r.folders;
     files = r.files;
     hasNext = r.hasNext;
+    // the page's 30 tape lookups are shared: file rows first, folder rows with what is left (cached tars cost nothing)
+    fmarks = await fileMarks(files);
+    dmarks = await folderMarksOf(view, c.at ?? Math.floor(Date.now() / 1000), c.dir, folders, new Set(files.filter((f) => f.source.kind === "set").map((f) => (f.source as { tarPath: string }).tarPath)).size);
   }
-  const marks = await fileMarks(files);
   const th = (label: string, key: SortKey | null, cls = "") => (key === null ? `<th class="${cls}">${label}</th>` : `<th class="${cls}"><a href="${esc(exUrl({ ...c, sort: key, desc: c.sort === key ? !c.desc : false, pageNo: 1 }))}">${label}${c.sort === key ? (c.desc ? " &#9660;" : " &#9650;") : ""}</a></th>`);
   const ck = (kind: string, path: string) => `<td class="ck"><input type="checkbox" name="p" value="${esc(`${kind}:${path}`)}"></td>`;
   const body =
-    folders.map((f) => `<tr data-row>${ck("d", pth(f.name))}<td class="ic">${ICON.folder}</td><td class="nm"><a href="${esc(exUrl({ ...c, dir: pth(f.name), q: "", pageNo: 1 }))}">${esc(f.name)}</a></td><td></td><td class="sz mut">--</td><td class="wh"></td></tr>`).join("") +
-    files.map((f) => `<tr data-row>${ck("f", f.path)}<td class="ic">${ICON.file}</td><td class="nm" title="${esc(f.path)}">${c.q ? `<a href="${esc(exUrl({ ...c, dir: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "", q: "", pageNo: 1 }))}">${esc(f.path)}</a>` : esc(f.name)}</td><td>${esc(fmtDate(f.mtime))}</td><td class="sz">${esc(sizeText(f.size))}</td><td class="wh">${whereBadge(marks.get(f))}</td></tr>`).join("");
+    folders.map((f) => `<tr data-row>${ck("d", pth(f.name))}<td class="ic">${ICON.folder}</td><td class="nm"><a href="${esc(exUrl({ ...c, dir: pth(f.name), q: "", pageNo: 1 }))}">${esc(f.name)}</a></td><td></td><td class="sz mut">--</td><td class="wh">${whereBadge(dmarks.get(f.name))}</td></tr>`).join("") +
+    files.map((f) => `<tr data-row>${ck("f", f.path)}<td class="ic">${ICON.file}</td><td class="nm" title="${esc(f.path)}">${c.q ? `<a href="${esc(exUrl({ ...c, dir: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "", q: "", pageNo: 1 }))}">${esc(f.path)}</a>` : esc(f.name)}</td><td>${esc(fmtDate(f.mtime))}</td><td class="sz">${esc(sizeText(f.size))}</td><td class="wh">${whereBadge(fmarks.get(f))}</td></tr>`).join("");
   const empty = folders.length + files.length === 0 ? `<div class="note mut">${c.q ? "Nothing found." : "Empty at this point in time."}</div>` : "";
   const added = u.searchParams.get("added");
   const note = added ? `<div class="note"><span class="w disk">${esc(added)} item(s) added to the restore selection</span></div>` : cut ? `<div class="note mut">Only the first ${MAX_SEARCH} results are shown; narrow the pattern.</div>` : "";
@@ -823,7 +926,41 @@ async function detailsHtml(view: View, at: number, kind: string, path: string): 
     const src = await folderSources(exploreQuery, view, at, path);
     const files = src.reduce((a, s) => a + s.files, 0);
     const bytes = src.reduce((a, s) => a + s.bytes, 0);
-    return `<h2>${esc(path || view.name)}</h2>${when}<table><tr><th>Type</th><td>folder</td></tr><tr><th>Entries</th><td>${files} file(s) in the folder and below</td></tr><tr><th>Total size</th><td>${esc(sizeText(bytes))} (${bytes} bytes)</td></tr>${src.map((s) => `<tr><th>${esc(s.member.source === "p5" ? `P5 ${s.member.client}` : `set ${s.member.set}`)}</th><td>${s.files} file(s), ${esc(sizeText(s.bytes))}<br><code>${esc(s.memberPath || "/")}</code></td></tr>`).join("")}</table>`;
+    // where the folder would be restored from: disk tars vs tape volumes (with barcodes), per member source
+    let hint = "";
+    if (files > 0) {
+      const parts: string[] = [];
+      for (const s of src) {
+        if (s.files === 0) continue;
+        if (s.member.source === "p5") {
+          const ids = await p5FolderPids(s.member.client, s.memberPath || "/", s.p5At ?? at);
+          let vols: Map<string, Vol> | null = null;
+          try {
+            vols = (await volumes()).vols;
+          } catch {
+            vols = null;
+          }
+          const codes = [...new Set(ids.map((id) => vols?.get(id)?.barcode || vols?.get(id)?.label || `volume ${id}`))];
+          parts.push(`P5 ${esc(s.member.client)}: tape-only backup, volumes ${codes.length ? esc(codes.join(", ")) : "?"}${vols === null ? " (lookup failed)" : ""}`);
+        } else {
+          // cap 30 lookups per detail page; disk tars first, and a disk tar without a cached tape answer stays unknown here
+          const locs = [];
+          let used = 0;
+          for (const t of [...(s.tars ?? [])].sort((a, b) => Number(onDisk(b.path)) - Number(onDisk(a.path)))) {
+            const disk = onDisk(t.path);
+            if (!lruHas(t.path) && !disk && used >= 30) {
+              locs.push({ name: t.name, files: t.files, disk, taped: null as VolLike[] | null });
+              continue;
+            }
+            if (!lruHas(t.path) && !disk) used++;
+            locs.push({ name: t.name, files: t.files, disk, taped: lruHas(t.path) || !disk ? (await tapeVersions(t.path)).versions.flatMap((v) => v.volumes) : null });
+          }
+          parts.push(`set ${esc(s.member.set)}: ${esc(folderRestoreHint(locs))}`);
+        }
+      }
+      hint = `<tr><th>Restore from</th><td>${parts.join("<br>") || "empty"}</td></tr>`;
+    }
+    return `<h2>${esc(path || view.name)}</h2>${when}<table><tr><th>Type</th><td>folder</td></tr><tr><th>Entries</th><td>${files} file(s) in the folder and below</td></tr><tr><th>Total size</th><td>${esc(sizeText(bytes))} (${bytes} bytes)</td></tr>${hint}${src.map((s) => `<tr><th>${esc(s.member.source === "p5" ? `P5 ${s.member.client}` : `set ${s.member.set}`)}</th><td>${s.files} file(s), ${esc(sizeText(s.bytes))}<br><code>${esc(s.memberPath || "/")}</code></td></tr>`).join("")}</table>`;
   }
   const f = await statFile(exploreQuery, view, at, path);
   if (!f) return `<h2>${esc(path)}</h2>${when}<p class="mut">No such file at that point in time.</p>`;
@@ -880,7 +1017,7 @@ async function buildPlan(items: SelItem[], dest: string): Promise<{ rows: PlanRo
         what = `P5 backup version of ${fmtDate(s.btime)} UTC, client ${s.client}`;
         cmd = `${cfg.cliName} restore_version ${shq(s.path)} ${shq(`${f.mtime}-${f.size}`)}${s.client !== cfg.p5Client ? ` --client ${shq(s.client)}` : ""}${to}`;
       }
-      rows.push({ item, what, size: f.size, where: m ? m.text : "", codes: m && (m.kind === "tape" || m.kind === "offline") ? m.codes : [], cmds: [cmd] });
+      rows.push({ item, what, size: f.size, where: m ? m.text : "", codes: m && (m.kind === "tape" || m.kind === "offline" || m.kind === "disk+tape") ? m.codes : [], cmds: [cmd] });
     } else {
       const src = await folderSources(exploreQuery, view, item.at, item.path);
       let looked = 0;
@@ -888,19 +1025,53 @@ async function buildPlan(items: SelItem[], dest: string): Promise<{ rows: PlanRo
         if (s.files === 0) continue;
         if (s.member.source === "p5") {
           const mem = s.member;
-          rows.push({ item, what: `P5 backup (client ${mem.client}, state of ${fmtDate(s.p5At ?? 0)} UTC), ${s.files} file(s) below`, size: s.bytes, where: "P5 index; tapes: see restore_options", codes: [], cmds: [`${cfg.cliName} restore --at ${shq(stampS(s.p5At ?? 0))} ${shq(s.memberPath || "/")}${mem.client !== cfg.p5Client ? ` --client ${shq(mem.client)}` : ""}${to}`] });
+          // the folder's volumes from addrs.db, like the file markers: a P5 backup is tape-only, so "tapes needed" must not say none
+          let vols: Map<string, Vol> | null = null;
+          try {
+            vols = (await volumes()).vols;
+          } catch {
+            vols = null;
+          }
+          const codes = new Set<string>();
+          let offline = false;
+          let unknown = 0;
+          if (existsSync(`${cfg.indexDir}/bsx_${mem.client}`)) {
+            const ids = await p5FolderPids(mem.client, s.memberPath || "/", s.p5At ?? item.at);
+            for (const id of ids) {
+              const v = vols?.get(id);
+              if (!v) {
+                unknown++;
+                codes.add(`volume ${id}`);
+                continue;
+              }
+              codes.add(v.barcode || v.label);
+              if (!inLibrary({ barcode: v.barcode, label: v.label, where: whereText(v) })) offline = true;
+            }
+          } else unknown = 1;
+          const where = vols === null ? "P5 index; volume lookup failed" : unknown ? `P5 index; volumes of ${s.files} file(s) not fully known (${unknown} volume id(s) unknown to P5)` : offline && codes.size ? `P5 index; some volumes are not in the library` : codes.size ? "P5 index; all volumes in the library" : "P5 index; no volume rows for these files (restore_options lists them per file)";
+          rows.push({ item, what: `P5 backup (client ${mem.client}, state of ${fmtDate(s.p5At ?? 0)} UTC), ${s.files} file(s) below`, size: s.bytes, where, codes: [...codes], cmds: [`${cfg.cliName} restore --at ${shq(stampS(s.p5At ?? 0))} ${shq(s.memberPath || "/")}${mem.client !== cfg.p5Client ? ` --client ${shq(mem.client)}` : ""}${to}`] });
         } else {
           const codes = new Set<string>();
           const lines: string[] = [];
+          const locs: ({ name: string; files: number } & { disk: boolean; taped?: VolLike[] | null })[] = [];
           for (const t of s.tars ?? []) {
-            if (onDisk(t.path)) { lines.push(`${t.name}: ${t.files} file(s), on disk`); continue; }
+            if (onDisk(t.path)) {
+              const vs = lruHas(t.path) ? (await tapeVersions(t.path)).versions.flatMap((v) => v.volumes) : null;
+              lines.push(`${t.name}: ${t.files} file(s), on disk${vs === null ? "" : vs.length ? ` + tape ${[...new Set(vs.map((x) => x.barcode || x.label))].join(", ")}` : ", not on tape"}`);
+              locs.push({ name: t.name, files: t.files, disk: true, taped: vs });
+              continue;
+            }
             if (looked++ < 10) {
               const vs = (await tapeVersions(t.path)).versions.flatMap((v) => v.volumes);
               vs.forEach((x) => codes.add(x.barcode || x.label));
               lines.push(`${t.name}: ${t.files} file(s), on tape ${[...new Set(vs.map((x) => x.barcode || x.label))].join(", ") || "?"}`);
-            } else lines.push(`${t.name}: ${t.files} file(s), tape not looked up`);
+              locs.push({ name: t.name, files: t.files, disk: false, taped: vs });
+            } else {
+              lines.push(`${t.name}: ${t.files} file(s), tape not looked up`);
+              locs.push({ name: t.name, files: t.files, disk: false, taped: null });
+            }
           }
-          rows.push({ item, what: `set ${s.member.set}, ${s.files} file(s) in ${s.tars?.length ?? 0} tar(s): ${lines.join("; ")}`, size: s.bytes, where: "", codes: [...codes], cmds: [`# no single command restores a folder from a tar set: restore each file with catalog_restore --set ${shq(s.member.set)} (see Details/search), or restore the tars above and extract`] });
+          rows.push({ item, what: `set ${s.member.set}, ${s.files} file(s) in ${s.tars?.length ?? 0} tar(s): ${lines.join("; ")}`, size: s.bytes, where: folderRestoreHint(locs), codes: [...codes], cmds: [`# no single command restores a folder from a tar set: restore each file with catalog_restore --set ${shq(s.member.set)} (see Details/search), or restore the tars above and extract`] });
         }
       }
       if (!rows.some((r) => r.item === item)) rows.push({ item, what: "empty at that point in time", size: 0, where: "", codes: [], cmds: [] });
