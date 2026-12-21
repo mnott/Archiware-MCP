@@ -36,7 +36,7 @@ td.nm{width:100%;max-width:1px;overflow:hidden;text-overflow:ellipsis}td.nm a{te
 td.sz,th.sz{text-align:right}td.ic,th.ic,td.ck,th.ck{width:26px;padding-right:0}td.wh{width:1%;text-align:right}
 td.ic svg{vertical-align:middle}
 .w{display:inline-block;font-size:10.5px;line-height:1.5;padding:0 .4rem;border-radius:8px;border:1px solid #b9c2c9;color:#55616b;background:#fff}
-.w.disk{color:#2e7d32;border-color:#a9cfab}.w.tape{color:#8a5a00;border-color:#dcc490}.w.off{color:#b3261e;border-color:#e3aaa6}
+.w.disk{color:#2e7d32;border-color:#a9cfab}.w.dt{color:#1b5e20;border-color:#7cb07f;background:#eaf5ea}.w.tape{color:#1f6fb2;border-color:#a9c8de;background:#eef6fc}.w.off{color:#b3261e;border-color:#e3aaa6}
 .pg{display:flex;gap:.4rem;align-items:center;padding:.4rem .7rem;border-top:1px solid var(--line);background:var(--tb)}
 .pg .sp{flex:1}.pg input[type=text]{width:3.2rem;text-align:center}.pg form{display:inline-flex;gap:.3rem;align-items:center}
 .act{display:flex;gap:.5rem;padding:.5rem .7rem;border-top:1px solid var(--line);background:#fff}
